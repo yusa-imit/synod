@@ -35,7 +35,7 @@ fn ids(comptime values: []const u64) []const NodeId {
     const Holder = struct {
         const list: [values.len]NodeId = blk: {
             var out: [values.len]NodeId = undefined;
-            for (values, 0..) |value, i| out[i] = @enumFromInt(value);
+            for (values, 0..) |value, i| out[i] = @fromBackingInt(@intCast(value));
             break :blk out;
         };
     };
@@ -136,9 +136,9 @@ fn expect_round_trip(change: *const ConfChange) !void {
     var u_learners: [membership.conf_ids_max]u64 = undefined;
     const want = try testing.allocator.alloc(u8, want_len);
     defer testing.allocator.free(want);
-    for (lists.voters, 0..) |id, i| u_voters[i] = @intFromEnum(id);
-    for (lists.voters_outgoing, 0..) |id, i| u_outgoing[i] = @intFromEnum(id);
-    for (lists.learners, 0..) |id, i| u_learners[i] = @intFromEnum(id);
+    for (lists.voters, 0..) |id, i| u_voters[i] = @backingInt(id);
+    for (lists.voters_outgoing, 0..) |id, i| u_outgoing[i] = @backingInt(id);
+    for (lists.learners, 0..) |id, i| u_learners[i] = @backingInt(id);
     const built = raw(
         want,
         kind_byte(change),
@@ -629,7 +629,7 @@ fn list_of(mask: u16, out: *[16]NodeId) []const NodeId {
     var n: usize = 0;
     for (0..16) |bit| {
         if (mask & (@as(u16, 1) << @intCast(bit)) == 0) continue;
-        out[n] = @enumFromInt(bit + 1);
+        out[n] = @fromBackingInt(@intCast(bit + 1));
         n += 1;
     }
     return out[0..n];

@@ -272,7 +272,7 @@ const RandomRun = struct {
 
     fn pop_all(run: *RandomRun) !void {
         while (run.rig.network.pop_due()) |message| {
-            const serial: usize = @intCast(@intFromEnum(message.header().term));
+            const serial: usize = @intCast(@backingInt(message.header().term));
             try testing.expect(serial >= 1 and serial <= run.sends);
             var scratch: [fx.entries_max]types.Entry = undefined;
             const expected = run.specs[serial - 1].build(&scratch);

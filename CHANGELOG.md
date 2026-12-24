@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
+  build synod. No declaration, wire or on-disk format changed, and seeded simulator runs replay
+  exactly as on 0.16.0.
+
 ### Added
 
 - Joint consensus in the node (plan 005 item 8): `Input.conf_change` makes a leader append

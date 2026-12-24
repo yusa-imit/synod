@@ -26,7 +26,7 @@ pub const Term = enum(u64) {
 
     /// Total order by numeric value. Any two terms are comparable; no precondition.
     pub fn order(a: Term, b: Term) std.math.Order {
-        const result = std.math.order(@intFromEnum(a), @intFromEnum(b));
+        const result = std.math.order(@backingInt(a), @backingInt(b));
         if (result == .eq) assert(a == b);
         if (result != .eq) assert(a != b);
         return result;
@@ -40,7 +40,7 @@ pub const Index = enum(u64) {
 
     /// Total order by numeric value. Any two indices are comparable; no precondition.
     pub fn order(a: Index, b: Index) std.math.Order {
-        const result = std.math.order(@intFromEnum(a), @intFromEnum(b));
+        const result = std.math.order(@backingInt(a), @backingInt(b));
         if (result == .eq) assert(a == b);
         if (result != .eq) assert(a != b);
         return result;
@@ -49,8 +49,8 @@ pub const Index = enum(u64) {
     /// The following index. Precondition: `index` < maxInt(u64). An index read from a message
     /// or from disk is data — range-check it and return a typed error before calling `next`.
     pub fn next(index: Index) Index {
-        assert(@intFromEnum(index) < std.math.maxInt(u64));
-        const result: Index = @enumFromInt(@intFromEnum(index) + 1);
+        assert(@backingInt(index) < std.math.maxInt(u64));
+        const result: Index = @fromBackingInt(@intCast(@backingInt(index) + 1));
         assert(result != .zero);
         assert(result.order(index) == .gt);
         return result;
@@ -238,7 +238,7 @@ fn validate_node_list(nodes: []const NodeId, max: u32, too_many: ConfError) Conf
     for (nodes, 0..) |node, i| {
         if (node == .none) return error.ConfNodesUnsorted;
         if (i == 0) continue;
-        if (@intFromEnum(node) <= @intFromEnum(nodes[i - 1])) return error.ConfNodesUnsorted;
+        if (@backingInt(node) <= @backingInt(nodes[i - 1])) return error.ConfNodesUnsorted;
     }
 }
 
@@ -360,7 +360,7 @@ fn validate_append_request(
         if (entry.data.len > limits.entry_bytes_max) return error.MessageTooLarge;
         // `previous_index` is peer data: range-check before `.next()` (its precondition
         // asserts `< maxInt(u64)`), per `Index.next`'s own doc comment.
-        if (@intFromEnum(previous_index) == std.math.maxInt(u64)) {
+        if (@backingInt(previous_index) == std.math.maxInt(u64)) {
             return error.MessageEntriesNotContiguous;
         }
         if (entry.index != previous_index.next()) return error.MessageEntriesNotContiguous;
@@ -461,27 +461,27 @@ test "types: NodeId, Term, Index are distinct types with a zero sentinel" {
     try std.testing.expect(@typeInfo(Term).@"enum".tag_type == u64);
     try std.testing.expect(@typeInfo(Index).@"enum".tag_type == u64);
     try std.testing.expect(@typeInfo(NodeId).@"enum".tag_type == u64);
-    try std.testing.expect(!@typeInfo(Term).@"enum".is_exhaustive);
-    try std.testing.expect(!@typeInfo(Index).@"enum".is_exhaustive);
-    try std.testing.expect(!@typeInfo(NodeId).@"enum".is_exhaustive);
-    try std.testing.expectEqual(@as(u64, 0), @intFromEnum(NodeId.none));
-    try std.testing.expectEqual(@as(u64, 0), @intFromEnum(Term.zero));
-    try std.testing.expectEqual(@as(u64, 0), @intFromEnum(Index.zero));
+    try std.testing.expect(@typeInfo(Term).@"enum".mode == .nonexhaustive);
+    try std.testing.expect(@typeInfo(Index).@"enum".mode == .nonexhaustive);
+    try std.testing.expect(@typeInfo(NodeId).@"enum".mode == .nonexhaustive);
+    try std.testing.expectEqual(@as(u64, 0), @backingInt(NodeId.none));
+    try std.testing.expectEqual(@as(u64, 0), @backingInt(Term.zero));
+    try std.testing.expectEqual(@as(u64, 0), @backingInt(Index.zero));
 }
 
 test "types: Term.order fixed cases" {
-    const t1: Term = @enumFromInt(1);
-    const t2: Term = @enumFromInt(2);
+    const t1: Term = @fromBackingInt(1);
+    const t2: Term = @fromBackingInt(2);
     try std.testing.expectEqual(std.math.Order.lt, Term.order(t1, t2));
     try std.testing.expectEqual(std.math.Order.eq, Term.order(t2, t2));
     try std.testing.expectEqual(std.math.Order.gt, Term.order(t2, t1));
 }
 
 test "types: Term.order boundaries" {
-    const max: Term = @enumFromInt(std.math.maxInt(u64));
-    const max_minus_one: Term = @enumFromInt(std.math.maxInt(u64) - 1);
+    const max: Term = @fromBackingInt(@intCast(std.math.maxInt(u64)));
+    const max_minus_one: Term = @fromBackingInt(@intCast(std.math.maxInt(u64) - 1));
     try std.testing.expectEqual(std.math.Order.eq, Term.order(.zero, .zero));
-    const one: Term = @enumFromInt(1);
+    const one: Term = @fromBackingInt(1);
     try std.testing.expectEqual(std.math.Order.lt, Term.order(.zero, one));
     try std.testing.expectEqual(std.math.Order.gt, Term.order(max, max_minus_one));
 }
@@ -492,16 +492,16 @@ test "types: Term.order seeded model against std.math.order" {
     for (0..1000) |_| {
         const a_raw = random.int(u64);
         const b_raw = random.int(u64);
-        const a: Term = @enumFromInt(a_raw);
-        const b: Term = @enumFromInt(b_raw);
+        const a: Term = @fromBackingInt(@intCast(a_raw));
+        const b: Term = @fromBackingInt(@intCast(b_raw));
         try std.testing.expectEqual(std.math.order(a_raw, b_raw), Term.order(a, b));
         try std.testing.expectEqual(Term.order(a, b).invert(), Term.order(b, a));
     }
 }
 
 test "types: Index.order fixed cases and boundaries" {
-    const index_one: Index = @enumFromInt(1);
-    const index_two: Index = @enumFromInt(2);
+    const index_one: Index = @fromBackingInt(1);
+    const index_two: Index = @fromBackingInt(2);
     try std.testing.expectEqual(std.math.Order.lt, Index.order(index_one, index_two));
     try std.testing.expectEqual(std.math.Order.eq, Index.order(index_two, index_two));
     try std.testing.expectEqual(std.math.Order.gt, Index.order(index_two, index_one));
@@ -514,19 +514,19 @@ test "types: Index.order seeded model against std.math.order" {
     for (0..1000) |_| {
         const a_raw = random.int(u64);
         const b_raw = random.int(u64);
-        const a: Index = @enumFromInt(a_raw);
-        const b: Index = @enumFromInt(b_raw);
+        const a: Index = @fromBackingInt(@intCast(a_raw));
+        const b: Index = @fromBackingInt(@intCast(b_raw));
         try std.testing.expectEqual(std.math.order(a_raw, b_raw), Index.order(a, b));
         try std.testing.expectEqual(Index.order(a, b).invert(), Index.order(b, a));
     }
 }
 
 test "types: Index.next moves strictly forward" {
-    try std.testing.expectEqual(@as(u64, 1), @intFromEnum(Index.zero.next()));
-    const forty_one: Index = @enumFromInt(41);
-    try std.testing.expectEqual(@as(u64, 42), @intFromEnum(forty_one.next()));
-    const max_minus_one: Index = @enumFromInt(std.math.maxInt(u64) - 1);
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), @intFromEnum(max_minus_one.next()));
+    try std.testing.expectEqual(@as(u64, 1), @backingInt(Index.zero.next()));
+    const forty_one: Index = @fromBackingInt(41);
+    try std.testing.expectEqual(@as(u64, 42), @backingInt(forty_one.next()));
+    const max_minus_one: Index = @fromBackingInt(@intCast(std.math.maxInt(u64) - 1));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), @backingInt(max_minus_one.next()));
     // Index.next's `assert(index < maxInt(u64))` precondition guards caller state, not data —
     // calling it on `maxInt` would panic, which cannot be exercised without crashing the test
     // process, so it is documented here rather than tested.
@@ -534,15 +534,15 @@ test "types: Index.next moves strictly forward" {
     const random = prng.random();
     for (0..100) |_| {
         const raw = random.intRangeAtMost(u64, 0, std.math.maxInt(u64) - 1);
-        const index: Index = @enumFromInt(raw);
+        const index: Index = @fromBackingInt(@intCast(raw));
         try std.testing.expectEqual(std.math.Order.gt, index.next().order(index));
     }
 }
 
 test "types: EntryKind is exhaustive with discriminants starting at 1" {
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(EntryKind.normal));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(EntryKind.conf_change));
-    try std.testing.expectEqual(@as(usize, 2), @typeInfo(EntryKind).@"enum".fields.len);
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(EntryKind.normal));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(EntryKind.conf_change));
+    try std.testing.expectEqual(@as(usize, 2), @typeInfo(EntryKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(?EntryKind, null), std.enums.fromInt(EntryKind, 0));
     try std.testing.expectEqual(@as(?EntryKind, null), std.enums.fromInt(EntryKind, 3));
 
@@ -561,8 +561,8 @@ test "types: EntryKind is exhaustive with discriminants starting at 1" {
 /// Test-only helper: builds an `Entry` from raw integers so test cases stay one line each.
 fn test_entry(index: u64, term: u64, kind: EntryKind, data: []const u8) Entry {
     return .{
-        .index = @enumFromInt(index),
-        .term = @enumFromInt(term),
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(@intCast(term)),
         .kind = kind,
         .data = data,
     };
@@ -592,9 +592,9 @@ test "types: HardState layout has no padding" {
 /// Test-only helper: builds a `HardState` from raw integers so test cases stay one line each.
 fn test_hard_state(term: u64, vote: u64, commit_index: u64) HardState {
     return .{
-        .term = @enumFromInt(term),
-        .vote = @enumFromInt(vote),
-        .commit_index = @enumFromInt(commit_index),
+        .term = @fromBackingInt(@intCast(term)),
+        .vote = @fromBackingInt(@intCast(vote)),
+        .commit_index = @fromBackingInt(@intCast(commit_index)),
     };
 }
 
@@ -622,14 +622,14 @@ test "types: HardState.eql seeded model against field-wise reference" {
     const random = prng.random();
     for (0..1000) |_| {
         const a: HardState = .{
-            .term = @enumFromInt(random.int(u64)),
-            .vote = @enumFromInt(random.int(u64)),
-            .commit_index = @enumFromInt(random.int(u64)),
+            .term = @fromBackingInt(@intCast(random.int(u64))),
+            .vote = @fromBackingInt(@intCast(random.int(u64))),
+            .commit_index = @fromBackingInt(@intCast(random.int(u64))),
         };
         const b: HardState = .{
-            .term = @enumFromInt(random.int(u64)),
-            .vote = @enumFromInt(random.int(u64)),
-            .commit_index = @enumFromInt(random.int(u64)),
+            .term = @fromBackingInt(@intCast(random.int(u64))),
+            .vote = @fromBackingInt(@intCast(random.int(u64))),
+            .commit_index = @fromBackingInt(@intCast(random.int(u64))),
         };
         const expected = a.term == b.term and a.vote == b.vote and a.commit_index == b.commit_index;
         try std.testing.expectEqual(expected, a.eql(&b));
@@ -729,11 +729,11 @@ test "types: Snapshot construction" {
     try std.testing.expectEqual(@as(usize, 0), empty_snapshot.data.len);
 
     const max_snapshot: Snapshot = .{
-        .index = @enumFromInt(std.math.maxInt(u64)),
-        .term = @enumFromInt(std.math.maxInt(u64)),
+        .index = @fromBackingInt(@intCast(std.math.maxInt(u64))),
+        .term = @fromBackingInt(@intCast(std.math.maxInt(u64))),
         .data = "state",
     };
-    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), @intFromEnum(max_snapshot.index));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), @backingInt(max_snapshot.index));
 }
 
 test "types: Error is exhaustively switchable" {
@@ -785,9 +785,9 @@ test "types: MessageError is exhaustively switchable" {
 fn test_header(term: u64, from: u64, to: u64) Header {
     return .{
         .protocol_version = protocol_version_current,
-        .term = @enumFromInt(term),
-        .from = @enumFromInt(from),
-        .to = @enumFromInt(to),
+        .term = @fromBackingInt(@intCast(term)),
+        .from = @fromBackingInt(@intCast(from)),
+        .to = @fromBackingInt(@intCast(to)),
     };
 }
 
@@ -798,27 +798,27 @@ const test_limits: Message.Limits = .{
 };
 
 test "types: MessageKind has 8 discriminants starting at 1" {
-    try std.testing.expectEqual(@as(usize, 8), @typeInfo(MessageKind).@"enum".fields.len);
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(MessageKind.request_vote));
-    try std.testing.expectEqual(@as(u8, 8), @intFromEnum(MessageKind.install_snapshot_response));
+    try std.testing.expectEqual(@as(usize, 8), @typeInfo(MessageKind).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(MessageKind.request_vote));
+    try std.testing.expectEqual(@as(u8, 8), @backingInt(MessageKind.install_snapshot_response));
     try std.testing.expectEqual(@as(?MessageKind, null), std.enums.fromInt(MessageKind, 0));
     try std.testing.expectEqual(@as(?MessageKind, null), std.enums.fromInt(MessageKind, 9));
 }
 
 test "types: every Message payload's field 0 is header: Header" {
-    inline for (@typeInfo(Message).@"union".fields) |field| {
-        const info = @typeInfo(field.type).@"struct";
-        try std.testing.expect(info.fields.len > 0);
-        try std.testing.expectEqualStrings("header", info.fields[0].name);
-        try std.testing.expectEqual(Header, info.fields[0].type);
-        try std.testing.expectEqual(@as(usize, 0), @offsetOf(field.type, "header"));
+    inline for (@typeInfo(Message).@"union".field_types) |Payload| {
+        const info = @typeInfo(Payload).@"struct";
+        try std.testing.expect(info.field_names.len > 0);
+        try std.testing.expectEqualStrings("header", info.field_names[0]);
+        try std.testing.expectEqual(Header, info.field_types[0]);
+        try std.testing.expectEqual(@as(usize, 0), @offsetOf(Payload, "header"));
     }
 }
 
 test "types: Message.header returns each variant's header via one exhaustive switch" {
     const head = test_header(5, 1, 2);
     const snapshot_configuration: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &.{},
     };
@@ -842,7 +842,7 @@ test "types: Message.header returns each variant's header via one exhaustive swi
         } },
         .{ .install_snapshot = .{
             .header = head,
-            .snapshot = .{ .index = @enumFromInt(1), .term = @enumFromInt(1), .data = "" },
+            .snapshot = .{ .index = @fromBackingInt(1), .term = @fromBackingInt(1), .data = "" },
             .configuration = snapshot_configuration,
         } },
         .{ .install_snapshot_response = .{ .header = head, .match_index = .zero } },
@@ -857,8 +857,8 @@ test "types: Message.header returns each variant's header via one exhaustive swi
 test "types: Message.validate accepts a well-formed request_vote and pre_vote" {
     const request: Message = .{ .request_vote = .{
         .header = test_header(5, 1, 2),
-        .last_log_index = @enumFromInt(10),
-        .last_log_term = @enumFromInt(4),
+        .last_log_index = @fromBackingInt(10),
+        .last_log_term = @fromBackingInt(4),
     } };
     try request.validate(test_limits);
     const pre: Message = .{ .pre_vote = .{
@@ -873,9 +873,9 @@ test "types: Message.validate accepts a well-formed append_entries with entries"
     const entries = [_]Entry{ test_entry(11, 5, .normal, "a"), test_entry(12, 5, .normal, "b") };
     const message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
-        .leader_commit = @enumFromInt(9),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
+        .leader_commit = @fromBackingInt(9),
         .round = 1,
         .entries = &entries,
     } };
@@ -886,7 +886,7 @@ test "types: Message.validate accepts an accepted and a rejected append_entries_
     const accepted: Message = .{ .append_entries_response = .{
         .header = test_header(5, 1, 2),
         .round = 1,
-        .outcome = .{ .accepted = @enumFromInt(12) },
+        .outcome = .{ .accepted = @fromBackingInt(12) },
     } };
     try accepted.validate(test_limits);
     const rejected: Message = .{ .append_entries_response = .{
@@ -899,13 +899,13 @@ test "types: Message.validate accepts an accepted and a rejected append_entries_
 
 test "types: Message.validate accepts a well-formed install_snapshot" {
     const configuration: Configuration = .{
-        .voters = &.{ @as(NodeId, @enumFromInt(1)), @as(NodeId, @enumFromInt(2)) },
+        .voters = &.{ @as(NodeId, @fromBackingInt(1)), @as(NodeId, @fromBackingInt(2)) },
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     const message: Message = .{ .install_snapshot = .{
         .header = test_header(5, 1, 2),
-        .snapshot = .{ .index = @enumFromInt(9), .term = @enumFromInt(4), .data = "state" },
+        .snapshot = .{ .index = @fromBackingInt(9), .term = @fromBackingInt(4), .data = "state" },
         .configuration = configuration,
     } };
     try message.validate(test_limits);
@@ -954,7 +954,7 @@ test "types: Message.validate rejects an inconsistent log position on request_vo
     const zero_index_nonzero_term: Message = .{ .request_vote = .{
         .header = test_header(5, 1, 2),
         .last_log_index = .zero,
-        .last_log_term = @enumFromInt(1),
+        .last_log_term = @fromBackingInt(1),
     } };
     try std.testing.expectError(
         error.MessageLogPositionInvalid,
@@ -962,8 +962,8 @@ test "types: Message.validate rejects an inconsistent log position on request_vo
     );
     const term_above_header: Message = .{ .request_vote = .{
         .header = test_header(5, 1, 2),
-        .last_log_index = @enumFromInt(1),
-        .last_log_term = @enumFromInt(6),
+        .last_log_index = @fromBackingInt(1),
+        .last_log_term = @fromBackingInt(6),
     } };
     try std.testing.expectError(
         error.MessageLogPositionInvalid,
@@ -974,7 +974,7 @@ test "types: Message.validate rejects an inconsistent log position on request_vo
 test "types: Message.validate rejects a nonzero log index with a zero term on request_vote" {
     const message: Message = .{ .request_vote = .{
         .header = test_header(5, 1, 2),
-        .last_log_index = @enumFromInt(1),
+        .last_log_index = @fromBackingInt(1),
         .last_log_term = .zero,
     } };
     try std.testing.expectError(error.MessageLogPositionInvalid, message.validate(test_limits));
@@ -990,7 +990,7 @@ test "types: Message.validate rejects an inconsistent prev log position on appen
     const zero_index_nonzero_term: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
         .prev_log_index = .zero,
-        .prev_log_term = @enumFromInt(1),
+        .prev_log_term = @fromBackingInt(1),
         .leader_commit = .zero,
         .round = 1,
         .entries = &.{},
@@ -1001,8 +1001,8 @@ test "types: Message.validate rejects an inconsistent prev log position on appen
     );
     const term_above_header: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(6),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(6),
         .leader_commit = .zero,
         .round = 1,
         .entries = &.{},
@@ -1013,8 +1013,8 @@ test "types: Message.validate rejects an inconsistent prev log position on appen
     );
     const term_at_header: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(5),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(5),
         .leader_commit = .zero,
         .round = 1,
         .entries = &.{},
@@ -1026,8 +1026,8 @@ test "types: Message.validate rejects non-contiguous append_entries" {
     const entries = [_]Entry{test_entry(12, 5, .normal, "a")}; // Skips index 11.
     const message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &entries,
@@ -1040,8 +1040,8 @@ test "types: Message.validate rejects entries at prev_log_index == maxInt withou
     const entries = [_]Entry{test_entry(std.math.maxInt(u64), 5, .normal, "a")};
     const message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(std.math.maxInt(u64) - 1),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(@intCast(std.math.maxInt(u64) - 1)),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &entries,
@@ -1054,8 +1054,8 @@ test "types: Message.validate rejects entries at prev_log_index == maxInt withou
     };
     const overflow_message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(std.math.maxInt(u64) - 1),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(@intCast(std.math.maxInt(u64) - 1)),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &two_entries,
@@ -1073,8 +1073,8 @@ test "types: Message.validate rejects an out-of-range entry term" {
     };
     const decreasing_message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &decreasing,
@@ -1087,8 +1087,8 @@ test "types: Message.validate rejects an out-of-range entry term" {
     const above_header = [_]Entry{test_entry(11, 6, .normal, "a")}; // header.term is 5.
     const above_message: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &above_header,
@@ -1101,8 +1101,8 @@ test "types: Message.validate rejects append_entries over the entries or bytes l
     for (&buf, 0..) |*entry, i| entry.* = test_entry(11 + i, 5, .normal, "x");
     const over_count: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &buf,
@@ -1117,8 +1117,8 @@ test "types: Message.validate rejects append_entries over the entries or bytes l
     const big_entry = [_]Entry{test_entry(11, 5, .normal, "too big")};
     const over_bytes: Message = .{ .append_entries = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &big_entry,
@@ -1135,14 +1135,14 @@ test "types: Message.validate rejects an invalid append_entries_response conflic
     const bad_shape: Message = .{ .append_entries_response = .{
         .header = test_header(5, 1, 2),
         .round = 1,
-        .outcome = .{ .rejected = .{ .index = .zero, .term = @enumFromInt(1) } },
+        .outcome = .{ .rejected = .{ .index = .zero, .term = @fromBackingInt(1) } },
     } };
     try std.testing.expectError(error.MessageConflictInvalid, bad_shape.validate(test_limits));
 
     const term_above_header: Message = .{ .append_entries_response = .{
         .header = test_header(5, 1, 2),
         .round = 1,
-        .outcome = .{ .rejected = .{ .index = @enumFromInt(1), .term = @enumFromInt(6) } },
+        .outcome = .{ .rejected = .{ .index = @fromBackingInt(1), .term = @fromBackingInt(6) } },
     } };
     try std.testing.expectError(
         error.MessageConflictInvalid,
@@ -1152,20 +1152,20 @@ test "types: Message.validate rejects an invalid append_entries_response conflic
 
 test "types: Message.validate rejects an invalid install_snapshot" {
     const configuration: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     const zero_index: Message = .{ .install_snapshot = .{
         .header = test_header(5, 1, 2),
-        .snapshot = .{ .index = .zero, .term = @enumFromInt(4), .data = "" },
+        .snapshot = .{ .index = .zero, .term = @fromBackingInt(4), .data = "" },
         .configuration = configuration,
     } };
     try std.testing.expectError(error.MessageSnapshotInvalid, zero_index.validate(test_limits));
 
     const term_above_header: Message = .{ .install_snapshot = .{
         .header = test_header(5, 1, 2),
-        .snapshot = .{ .index = @enumFromInt(9), .term = @enumFromInt(6), .data = "" },
+        .snapshot = .{ .index = @fromBackingInt(9), .term = @fromBackingInt(6), .data = "" },
         .configuration = configuration,
     } };
     try std.testing.expectError(
@@ -1180,7 +1180,7 @@ test "types: Message.validate rejects an invalid install_snapshot" {
     };
     const empty_voters: Message = .{ .install_snapshot = .{
         .header = test_header(5, 1, 2),
-        .snapshot = .{ .index = @enumFromInt(9), .term = @enumFromInt(4), .data = "" },
+        .snapshot = .{ .index = @fromBackingInt(9), .term = @fromBackingInt(4), .data = "" },
         .configuration = bad_configuration,
     } };
     try std.testing.expectError(error.ConfVotersEmpty, empty_voters.validate(test_limits));
@@ -1188,13 +1188,13 @@ test "types: Message.validate rejects an invalid install_snapshot" {
 
 test "types: Message.validate rejects an oversized snapshot" {
     const configuration: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     const message: Message = .{ .install_snapshot = .{
         .header = test_header(5, 1, 2),
-        .snapshot = .{ .index = @enumFromInt(9), .term = @enumFromInt(4), .data = "too big" },
+        .snapshot = .{ .index = @fromBackingInt(9), .term = @fromBackingInt(4), .data = "too big" },
         .configuration = configuration,
     } };
     const tight: Message.Limits = .{
@@ -1209,8 +1209,8 @@ test "types: AppendRequest.entries and SnapshotRequest.snapshot.data are borrowe
     const entries = [_]Entry{test_entry(11, 5, .normal, "a")};
     const append: AppendRequest = .{
         .header = test_header(5, 1, 2),
-        .prev_log_index = @enumFromInt(10),
-        .prev_log_term = @enumFromInt(4),
+        .prev_log_index = @fromBackingInt(10),
+        .prev_log_term = @fromBackingInt(4),
         .leader_commit = .zero,
         .round = 1,
         .entries = &entries,
@@ -1218,10 +1218,14 @@ test "types: AppendRequest.entries and SnapshotRequest.snapshot.data are borrowe
     try std.testing.expectEqual(@as([*]const Entry, &entries), append.entries.ptr);
 
     const data = "state";
-    const snapshot: Snapshot = .{ .index = @enumFromInt(1), .term = @enumFromInt(1), .data = data };
+    const snapshot: Snapshot = .{
+        .index = @fromBackingInt(1),
+        .term = @fromBackingInt(1),
+        .data = data,
+    };
     try std.testing.expectEqual(data.ptr, snapshot.data.ptr);
 
-    const voters = [_]NodeId{@enumFromInt(1)};
+    const voters = [_]NodeId{@fromBackingInt(1)};
     const configuration: Configuration = .{
         .voters = &voters,
         .voters_outgoing = &.{},
@@ -1232,15 +1236,15 @@ test "types: AppendRequest.entries and SnapshotRequest.snapshot.data are borrowe
 
 test "types: Configuration.validate accepts a minimal and a joint configuration" {
     const solo: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     try solo.validate();
     const joint: Configuration = .{
-        .voters = &.{ @as(NodeId, @enumFromInt(2)), @as(NodeId, @enumFromInt(3)) },
-        .voters_outgoing = &.{@as(NodeId, @enumFromInt(1))},
-        .learners = &.{@as(NodeId, @enumFromInt(4))},
+        .voters = &.{ @as(NodeId, @fromBackingInt(2)), @as(NodeId, @fromBackingInt(3)) },
+        .voters_outgoing = &.{@as(NodeId, @fromBackingInt(1))},
+        .learners = &.{@as(NodeId, @fromBackingInt(4))},
     };
     try joint.validate();
 }
@@ -1256,7 +1260,7 @@ test "types: Configuration.validate rejects an empty voter set" {
 
 test "types: Configuration.validate rejects more than voters_max voters" {
     var voters: [voters_max + 1]NodeId = undefined;
-    for (&voters, 0..) |*voter, i| voter.* = @enumFromInt(i + 1);
+    for (&voters, 0..) |*voter, i| voter.* = @fromBackingInt(@intCast(i + 1));
     const configuration: Configuration = .{
         .voters = &voters,
         .voters_outgoing = &.{},
@@ -1267,9 +1271,9 @@ test "types: Configuration.validate rejects more than voters_max voters" {
 
 test "types: Configuration.validate rejects more than learners_max learners" {
     var learners: [learners_max + 1]NodeId = undefined;
-    for (&learners, 0..) |*learner, i| learner.* = @enumFromInt(i + 1);
+    for (&learners, 0..) |*learner, i| learner.* = @fromBackingInt(@intCast(i + 1));
     const configuration: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &learners,
     };
@@ -1278,14 +1282,14 @@ test "types: Configuration.validate rejects more than learners_max learners" {
 
 test "types: Configuration.validate rejects unsorted, duplicate, and .none node lists" {
     const unsorted: Configuration = .{
-        .voters = &.{ @as(NodeId, @enumFromInt(2)), @as(NodeId, @enumFromInt(1)) },
+        .voters = &.{ @as(NodeId, @fromBackingInt(2)), @as(NodeId, @fromBackingInt(1)) },
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     try std.testing.expectError(error.ConfNodesUnsorted, unsorted.validate());
 
     const duplicate: Configuration = .{
-        .voters = &.{ @as(NodeId, @enumFromInt(1)), @as(NodeId, @enumFromInt(1)) },
+        .voters = &.{ @as(NodeId, @fromBackingInt(1)), @as(NodeId, @fromBackingInt(1)) },
         .voters_outgoing = &.{},
         .learners = &.{},
     };
@@ -1301,22 +1305,22 @@ test "types: Configuration.validate rejects unsorted, duplicate, and .none node 
 
 test "types: Configuration.validate rejects a learner that is also a voter" {
     const configuration: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
-        .learners = &.{@as(NodeId, @enumFromInt(1))},
+        .learners = &.{@as(NodeId, @fromBackingInt(1))},
     };
     try std.testing.expectError(error.ConfLearnerIsVoter, configuration.validate());
 }
 
 test "types: ConfChange.validate enforces enter_joint and leave_joint shape" {
     const settled: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(1))},
         .voters_outgoing = &.{},
         .learners = &.{},
     };
     const joint: Configuration = .{
-        .voters = &.{@as(NodeId, @enumFromInt(2))},
-        .voters_outgoing = &.{@as(NodeId, @enumFromInt(1))},
+        .voters = &.{@as(NodeId, @fromBackingInt(2))},
+        .voters_outgoing = &.{@as(NodeId, @fromBackingInt(1))},
         .learners = &.{},
     };
     const enter: ConfChange = .{ .enter_joint = joint };
@@ -1342,7 +1346,7 @@ test "types: Configuration.validate seeded model against a reference predicate" 
     for (0..500) |_| {
         var voters_buf: [4]NodeId = undefined;
         const voters_len = random.intRangeAtMost(usize, 0, 4);
-        for (voters_buf[0..voters_len], 0..) |*node, i| node.* = @enumFromInt(i + 1);
+        for (voters_buf[0..voters_len], 0..) |*node, i| node.* = @fromBackingInt(@intCast(i + 1));
         const configuration: Configuration = .{
             .voters = voters_buf[0..voters_len],
             .voters_outgoing = &.{},

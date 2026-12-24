@@ -136,10 +136,10 @@ fn replicate_below_base(node: *Node, request: *const AppendRequest) void {
     const base = node.log.base;
     assert(request.prev_log_index.order(base.index) == .lt);
     assert(base.index != .zero);
-    const skip_raw = @intFromEnum(base.index) - @intFromEnum(request.prev_log_index);
+    const skip_raw = @backingInt(base.index) - @backingInt(request.prev_log_index);
     assert(skip_raw >= 1);
-    const matched: Index = @enumFromInt(@intFromEnum(request.prev_log_index) +
-        request.entries.len);
+    const matched: Index = @fromBackingInt(@intCast(@backingInt(request.prev_log_index) +
+        request.entries.len));
     // The batch ends below the base: committed here, so equal to the leader's. Nothing to check
     // or store, and `matched <= base <= commit` leaves the commit index where it is.
     if (skip_raw > request.entries.len) return reply(node, request, .{ .accepted = matched });
@@ -168,17 +168,17 @@ fn replicate_from(node: *Node, request: *const AppendRequest) void {
     const plan = plan_walk(node, request) orelse return;
     if (plan.keep < node.log.count) cut_log(node, plan.keep);
     append_rest(node, request.entries[plan.first..]);
-    const matched = @intFromEnum(request.prev_log_index) + request.entries.len;
+    const matched = @backingInt(request.prev_log_index) + request.entries.len;
     commit_module.advance_follower(node, request.leader_commit, matched);
-    reply(node, request, .{ .accepted = @enumFromInt(matched) });
+    reply(node, request, .{ .accepted = @fromBackingInt(@intCast(matched)) });
 }
 
 /// Walks the batch against our log. Returns null (drop the request, mutate nothing) when the
 /// first conflict is at or below `commit_index`, or when the result would not fit.
 /// Precondition: `prev_log_index <= last_index` and the term there matched.
 fn plan_walk(node: *const Node, request: *const AppendRequest) ?Plan {
-    const prev: u64 = @intFromEnum(request.prev_log_index);
-    const base: u64 = @intFromEnum(node.log.base.index);
+    const prev: u64 = @backingInt(request.prev_log_index);
+    const base: u64 = @backingInt(node.log.base.index);
     const count: u32 = node.log.count;
     assert(prev <= base + count);
     assert(prev >= base);
@@ -186,18 +186,18 @@ fn plan_walk(node: *const Node, request: *const AppendRequest) ?Plan {
     var plan: Plan = .{ .first = request.entries.len, .keep = count };
     for (request.entries, 0..) |item, i| {
         const index = prev + 1 + i;
-        assert(@intFromEnum(item.index) == index); // `Message.validate` checked contiguity.
+        assert(@backingInt(item.index) == index); // `Message.validate` checked contiguity.
         if (index > base + count) {
             plan = .{ .first = i, .keep = count };
             break;
         }
         if (node.log.entry_at(item.index).term == item.term) continue;
-        if (index <= @intFromEnum(node.commit_index)) return null;
+        if (index <= @backingInt(node.commit_index)) return null;
         plan = .{ .first = i, .keep = @intCast(index - base - 1) };
         break;
     }
     assert(plan.first <= request.entries.len);
-    assert(base + plan.keep >= @intFromEnum(node.commit_index));
+    assert(base + plan.keep >= @backingInt(node.commit_index));
     if (!fits(node, plan, request.entries)) return null;
     return plan;
 }
@@ -227,10 +227,10 @@ fn bytes_of(entries: []const Entry) u64 {
 /// Precondition: `keep < log.count`.
 fn cut_log(node: *Node, keep: u32) void {
     assert(keep < node.log.count);
-    const base: u64 = @intFromEnum(node.log.base.index);
-    assert(base + keep >= @intFromEnum(node.commit_index));
+    const base: u64 = @backingInt(node.log.base.index);
+    assert(base + keep >= @backingInt(node.commit_index));
     const freed = bytes_of(node.log.entries[keep..node.log.count]);
-    const from: Index = @enumFromInt(base + keep + 1);
+    const from: Index = @fromBackingInt(@intCast(base + keep + 1));
     node.log.truncate(from);
     node.bytes_used -= @intCast(freed);
     node.emit(.{ .truncate = from });

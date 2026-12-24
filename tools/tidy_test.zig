@@ -64,7 +64,7 @@ test "tidy: check_line_lengths returns empty slice when every line fits the limi
 }
 
 test "tidy: check_line_lengths treats an exactly-100-column line as not a violation" {
-    const line = "a" ** 100;
+    const line = &@as([100]u8, @splat('a'));
     const source = line ++ "\n";
     const violations = try tidy.check_line_lengths(testing.allocator, "src/example.zig", source);
     defer testing.allocator.free(violations);
@@ -72,7 +72,7 @@ test "tidy: check_line_lengths treats an exactly-100-column line as not a violat
 }
 
 test "tidy: check_line_lengths flags an exactly-101-column line with correct line and length" {
-    const line = "a" ** 101;
+    const line = &@as([101]u8, @splat('a'));
     const source = "short\n" ++ line ++ "\n";
     const violations = try tidy.check_line_lengths(testing.allocator, "src/example.zig", source);
     defer testing.allocator.free(violations);
@@ -83,7 +83,7 @@ test "tidy: check_line_lengths flags an exactly-101-column line with correct lin
 }
 
 test "tidy: check_line_lengths flags only the offending line among several short ones" {
-    const long_line = "b" ** 150;
+    const long_line = &@as([150]u8, @splat('b'));
     const source = "ok\n" ++ long_line ++ "\nok again\n";
     const violations = try tidy.check_line_lengths(testing.allocator, "src/example.zig", source);
     defer testing.allocator.free(violations);
@@ -93,7 +93,7 @@ test "tidy: check_line_lengths flags only the offending line among several short
 }
 
 test "tidy: check_line_lengths flags a too-long final line even with no trailing newline" {
-    const long_line = "c" ** 120;
+    const long_line = &@as([120]u8, @splat('c'));
     const violations = try tidy.check_line_lengths(testing.allocator, "src/example.zig", long_line);
     defer testing.allocator.free(violations);
     try testing.expectEqual(@as(usize, 1), violations.len);
@@ -725,7 +725,7 @@ test "tidy: check_file_size_only detects a line-too-long violation in a tools/*.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const long_comment = "// " ++ ("a" ** 150);
+    const long_comment = "// " ++ &@as([150]u8, @splat('a'));
     const source = "//! fixture module\n" ++ long_comment ++ "\nfn f() void {}\n";
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "example.zig", .data = source });
 

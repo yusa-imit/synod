@@ -101,7 +101,7 @@ const Harness = struct {
             .apply => |batch| {
                 for (batch) |item| {
                     h.applied += 1;
-                    try testing.expectEqual(h.applied, @intFromEnum(item.index));
+                    try testing.expectEqual(h.applied, @backingInt(item.index));
                 }
             },
             else => {},
@@ -176,7 +176,7 @@ const Harness = struct {
         try testing.expectEqual(idx(h.snapshot), h.node().status().snapshot_index);
         try testing.expectEqual(idx(h.base), h.node().log.base.index);
         try testing.expectEqual(last_before, h.node().log.last_index());
-        const kept: u64 = @intFromEnum(last_before) - h.base;
+        const kept: u64 = @backingInt(last_before) - h.base;
         try testing.expectEqual(@as(u32, @intCast(kept)), h.node().log.count);
         if (h.base > 0) try testing.expectEqual(term(h.entry_term), h.node().log.base.term);
         if (h.node().log.count > 0) {
@@ -489,9 +489,9 @@ test "snapshot policy: a save never moves the base backwards" {
     var previous: u64 = 0;
     for (1..30) |n| {
         try h.drive_propose(@intCast(n));
-        const base = @intFromEnum(h.node().log.base.index);
+        const base = @backingInt(h.node().log.base.index);
         try testing.expect(base >= previous);
-        try testing.expect(base <= @intFromEnum(h.node().status().snapshot_index));
+        try testing.expect(base <= @backingInt(h.node().status().snapshot_index));
         previous = base;
     }
     try testing.expect(previous > 20);
@@ -500,8 +500,8 @@ test "snapshot policy: a save never moves the base backwards" {
 // ---- effect shape --------------------------------------------------------------------------
 
 test "snapshot policy: the snapshot phase is 5, after notify, and a due reports it" {
-    try testing.expectEqual(@as(u8, 5), @intFromEnum(Effect.Phase.snapshot));
-    try testing.expect(@intFromEnum(Effect.Phase.snapshot) > @intFromEnum(Effect.Phase.notify));
+    try testing.expectEqual(@as(u8, 5), @backingInt(Effect.Phase.snapshot));
+    try testing.expect(@backingInt(Effect.Phase.snapshot) > @backingInt(Effect.Phase.notify));
     const due: Effect = .{ .snapshot_due = .{
         .snapshot = .{ .index = idx(7), .term = term(2) },
         .configuration = fixtures.configuration,

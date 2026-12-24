@@ -77,7 +77,7 @@ test "invariants: violation_of maps every property to its own named error" {
         .{ .state_machine_safety, error.StateMachineSafety },
         .{ .linearizability, error.Linearizability },
     };
-    comptime std.debug.assert(table.len == @typeInfo(Property).@"enum".fields.len);
+    comptime std.debug.assert(table.len == @typeInfo(Property).@"enum".field_names.len);
     inline for (table) |row| {
         const result: Violation!void = invariants.violation_of(row[0]);
         try testing.expectError(row[1], result);

@@ -75,8 +75,8 @@ pub fn violation_of(property: Property) Violation {
         .state_machine_safety => error.StateMachineSafety,
         .linearizability => error.Linearizability,
     };
-    assert(@intFromEnum(property) >= 1);
-    assert(@intFromEnum(property) <= properties_count + 1);
+    assert(@backingInt(property) >= 1);
+    assert(@backingInt(property) <= properties_count + 1);
     return violation;
 }
 
@@ -92,7 +92,7 @@ pub const Observation = struct {
 /// The index just before the first entry of the window `one` observes; `null` when the status
 /// claims fewer than `log.len` entries.
 fn window_base(one: *const Observation) ?u64 {
-    const last: u64 = @intFromEnum(one.status.last_index);
+    const last: u64 = @backingInt(one.status.last_index);
     if (last < one.log.len) return null;
     const base = last - one.log.len;
     assert(base + one.log.len == last);
@@ -101,19 +101,19 @@ fn window_base(one: *const Observation) ?u64 {
 
 /// Wyhash of term (little-endian), kind and data (the index is implied by position).
 pub fn fingerprint(entry: *const Entry) u64 {
-    assert(@intFromEnum(entry.kind) != 0);
+    assert(@backingInt(entry.kind) != 0);
     assert(entry.data.len <= std.math.maxInt(u32));
     var hasher = std.hash.Wyhash.init(0);
-    const term = std.mem.nativeToLittle(u64, @intFromEnum(entry.term));
+    const term = std.mem.nativeToLittle(u64, @backingInt(entry.term));
     hasher.update(std.mem.asBytes(&term));
-    hasher.update(&[1]u8{@intFromEnum(entry.kind)});
+    hasher.update(&[1]u8{@backingInt(entry.kind)});
     hasher.update(entry.data);
     return hasher.final();
 }
 
 fn entry_eql(a: *const Entry, b: *const Entry) bool {
-    assert(@intFromEnum(a.kind) != 0);
-    assert(@intFromEnum(b.kind) != 0);
+    assert(@backingInt(a.kind) != 0);
+    assert(@backingInt(b.kind) != 0);
     return a.term == b.term and a.kind == b.kind and std.mem.eql(u8, a.data, b.data);
 }
 
@@ -315,7 +315,7 @@ pub const Checker = struct {
         assert(node_index < checker.options.nodes_count);
         assert(checker.chosen_max <= checker.options.chosen_entries_max);
         const memory = &checker.nodes[node_index];
-        const at: u64 = @intFromEnum(index);
+        const at: u64 = @backingInt(index);
         if (at != memory.applied + 1) return checker.fail(.state_machine_safety);
         if (at > memory.commit) return checker.fail(.state_machine_safety);
         assert(memory.commit <= checker.chosen_max); // A commit is chosen when observed.
@@ -338,7 +338,7 @@ pub const Checker = struct {
         assert(node_index < checker.options.nodes_count);
         assert(checker.chosen_max <= checker.options.chosen_entries_max);
         const memory = &checker.nodes[node_index];
-        const at: u64 = @intFromEnum(applied_index);
+        const at: u64 = @backingInt(applied_index);
         if (at <= memory.applied) return checker.fail(.state_machine_safety);
         if (at > checker.chosen_max) return checker.fail(.state_machine_safety);
         memory.applied = at;
@@ -360,7 +360,7 @@ pub const Checker = struct {
     ) Violation!void {
         assert(node_index < checker.options.nodes_count);
         assert(checker.digests.len == checker.options.log_entries_max);
-        const at: u64 = @intFromEnum(applied_index);
+        const at: u64 = @backingInt(applied_index);
         const ring_len: u64 = checker.digests.len;
         if (at +| ring_len <= checker.digest_newest) return; // Older than the ring.
 
@@ -388,7 +388,7 @@ pub const Checker = struct {
     /// The first latched violation of `property`, or ok.
     pub fn check(checker: *const Checker, property: Property) Violation!void {
         assert(property != .linearizability);
-        const slot = @intFromEnum(property) - 1;
+        const slot = @backingInt(property) - 1;
         assert(slot < properties_count);
         if (checker.latched[slot]) |violation| return violation;
     }
@@ -403,7 +403,7 @@ pub const Checker = struct {
     /// Latches the first violation of `property` and returns it.
     fn fail(checker: *Checker, property: Property) Violation {
         assert(property != .linearizability);
-        const slot = @intFromEnum(property) - 1;
+        const slot = @backingInt(property) - 1;
         assert(slot < properties_count);
         if (checker.latched[slot] == null) checker.latched[slot] = violation_of(property);
         return violation_of(property);
@@ -414,7 +414,7 @@ pub const Checker = struct {
         assert(one.log.len <= checker.options.log_entries_max);
         const base = window_base(one) orelse return checker.fail(.state_machine_safety);
         for (one.log, 0..) |*entry, i| {
-            if (@intFromEnum(entry.index) != base + 1 + i) {
+            if (@backingInt(entry.index) != base + 1 + i) {
                 return checker.fail(.state_machine_safety);
             }
             checker.scratch[i] = fingerprint(entry);
@@ -432,7 +432,7 @@ pub const Checker = struct {
     /// cannot see). Chosen entries past `chosen_entries_max` are `ChosenExhausted`.
     fn commit_node(checker: *Checker, one: *const Observation, base: u64) ObserveError!void {
         const memory = &checker.nodes[one.node_index];
-        const commit: u64 = @intFromEnum(one.status.commit_index);
+        const commit: u64 = @backingInt(one.status.commit_index);
         if (commit > base + one.log.len) return checker.fail(.state_machine_safety); // Not held.
         const seen = memory.commit;
         assert(seen <= checker.chosen_max);
@@ -445,7 +445,7 @@ pub const Checker = struct {
                 if (have != want) return checker.fail(.state_machine_safety);
             }
         }
-        const term: u64 = @intFromEnum(one.status.term);
+        const term: u64 = @backingInt(one.status.term);
         for (@as(usize, @intCast(seen))..@as(usize, @intCast(commit))) |i| {
             const have = if (i < base) // Compacted: chosen already, or in a leader's old window.
                 checker.compacted_print(one, i) orelse return checker.fail(.state_machine_safety)
@@ -474,7 +474,7 @@ pub const Checker = struct {
         if (at < checker.chosen_max) return checker.chosen_prints[at];
         const memory = &checker.nodes[one.node_index];
         if (!memory.leading) return null;
-        if (memory.leader_term != @intFromEnum(one.status.term)) return null;
+        if (memory.leader_term != @backingInt(one.status.term)) return null;
         if (at < memory.leader_base) return null; // Compacted before it was last seen.
         const offset = at - @as(usize, @intCast(memory.leader_base));
         if (offset >= memory.leader_len) return null;
@@ -486,7 +486,7 @@ pub const Checker = struct {
     fn leader_table(checker: *Checker, one: *const Observation) ObserveError!void {
         assert(one.status.role == .leader);
         assert(one.node_index < checker.options.nodes_count);
-        const term: u64 = @intFromEnum(one.status.term);
+        const term: u64 = @backingInt(one.status.term);
         if (term > checker.options.terms_max) return error.TermsExhausted;
         const id = one.node_index + 1;
         const known = checker.leader_of_term[@intCast(term)];
@@ -501,7 +501,7 @@ pub const Checker = struct {
         assert(one.status.role == .leader);
         assert(one.log.len <= checker.options.log_entries_max);
         const memory = &checker.nodes[one.node_index];
-        const term: u64 = @intFromEnum(one.status.term);
+        const term: u64 = @backingInt(one.status.term);
         const log_max: usize = checker.options.log_entries_max;
         const row = checker.leader_prints[one.node_index * log_max ..][0..log_max];
         if (memory.leading and memory.leader_term == term) {
@@ -521,7 +521,7 @@ pub const Checker = struct {
     /// Leader completeness: a leader of `term` holds every entry chosen in a term <= `term`
     /// (the ones it compacted below its window are not re-read).
     fn leader_complete(checker: *Checker, one: *const Observation, base: u64) Violation!void {
-        const term: u64 = @intFromEnum(one.status.term);
+        const term: u64 = @backingInt(one.status.term);
         assert(one.status.role == .leader);
         assert(checker.chosen_max <= checker.options.chosen_entries_max);
         const last = base + one.log.len;

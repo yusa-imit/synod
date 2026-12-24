@@ -50,11 +50,11 @@ const Model = struct {
         var applied_sum: u64 = 0;
         for (0..model.nodes_count) |slot| {
             const status = simulation.status(@intCast(slot)).?;
-            const commit: u64 = @intFromEnum(status.commit_index);
-            const applied: u64 = @intFromEnum(status.applied_index);
+            const commit: u64 = @backingInt(status.commit_index);
+            const applied: u64 = @backingInt(status.applied_index);
             try testing.expect(commit >= model.commit_seen[slot]); // Never regresses.
             try testing.expect(applied <= commit);
-            try testing.expect(commit <= @intFromEnum(status.last_index));
+            try testing.expect(commit <= @backingInt(status.last_index));
             model.commit_seen[slot] = commit;
             commit_top = @max(commit_top, commit);
             applied_sum += applied;
@@ -145,8 +145,8 @@ fn expect_converged(simulation: *const Simulation, count: u8) !void {
     try testing.expect(top >= 1); // At least the new leader's empty entry is committed.
     for (0..count) |slot| {
         const status = simulation.status(@intCast(slot)).?;
-        try testing.expectEqual(top, @intFromEnum(status.commit_index));
-        try testing.expectEqual(top, @intFromEnum(status.last_index));
+        try testing.expectEqual(top, @backingInt(status.commit_index));
+        try testing.expectEqual(top, @backingInt(status.last_index));
     }
 }
 

@@ -31,7 +31,7 @@ fn mix64(value: u64) u64 {
 /// The seed of stream `stream`, lane `lane`, under `root_seed`:
 /// `mix64(root ^ mix64((stream << 32) | lane))`.
 pub fn derive_seed(root_seed: u64, stream: Stream, lane: u32) u64 {
-    const stream_word: u64 = @intFromEnum(stream);
+    const stream_word: u64 = @backingInt(stream);
     return mix64(root_seed ^ mix64((stream_word << 32) | lane));
 }
 

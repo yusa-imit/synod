@@ -132,7 +132,7 @@ fn expect_rejected(effects: Effects, round: u64, at_term: u64, at: u64, at_term_
 fn truncate_of(effects: Effects) !?u64 {
     try testing.expect(fixtures.count_effects(effects, .truncate) <= 1);
     for (effects.items) |effect| switch (effect) {
-        .truncate => |from| return @intFromEnum(from),
+        .truncate => |from| return @backingInt(from),
         else => {},
     };
     return null;
@@ -187,7 +187,7 @@ const Figure = struct {
 /// A leader request that sends entries `next..=last` with `prev = next - 1`.
 fn leader_request(leader: []const Entry, last: usize, next: u64, round: u64) Message {
     const prev = next - 1;
-    const prev_term: u64 = if (prev == 0) 0 else @intFromEnum(leader[prev - 1].term);
+    const prev_term: u64 = if (prev == 0) 0 else @backingInt(leader[prev - 1].term);
     return append_msg(2, 8, prev, prev_term, round, leader[prev..last]);
 }
 
@@ -700,11 +700,11 @@ const Reference = struct {
         }
         for (entries, 0..) |item, i| {
             const index = prev + i + 1;
-            if (index <= ref.len and ref.terms[index - 1] == @intFromEnum(item.term)) continue;
+            if (index <= ref.len and ref.terms[index - 1] == @backingInt(item.term)) continue;
             if (index <= ref.len) ref.truncate = index;
             ref.len = index - 1;
             for (entries[i..]) |rest| {
-                ref.terms[ref.len] = @intFromEnum(rest.term);
+                ref.terms[ref.len] = @backingInt(rest.term);
                 ref.len += 1;
             }
             ref.appended = entries.len - i;
@@ -752,7 +752,7 @@ fn model_run(seed: u64) !void {
         const prev = below(&prng, leader_len + 1);
         const count = below(&prng, @as(u64, @min(3, leader_len - prev)) + 1);
         const batch = leader[prev .. prev + count];
-        const prev_term: u64 = if (prev == 0) 0 else @intFromEnum(leader[prev - 1].term);
+        const prev_term: u64 = if (prev == 0) 0 else @backingInt(leader[prev - 1].term);
         const effects = try recv(&rig, append_msg(2, 8, prev, prev_term, step + 1, batch));
 
         const want = ref.step(prev, prev_term, batch);

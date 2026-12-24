@@ -118,7 +118,7 @@ test "node: restore log boundaries empty, one, max are accepted and max plus one
 }
 
 test "node: restore bytes at log_bytes_max are accepted and one byte more is full" {
-    const full = "x" ** 32;
+    const full = &@as([32]u8, @splat('x'));
     const exact = [_]Entry{ entry(1, 1, full), entry(2, 1, full) };
     const over = [_]Entry{ entry(1, 1, full), entry(2, 1, full), entry(3, 1, "y") };
     try testing.expectEqual(@as(u32, 64), config.log_bytes_max);
@@ -230,11 +230,11 @@ test "node: init fails cleanly at each allocation and deinit frees them all" {
 test "node: no method takes an allocator after init" {
     inline for (.{ Node.step, Node.status, Node.entries, Node.check_invariants }) |function| {
         const info = @typeInfo(@TypeOf(function)).@"fn";
-        inline for (info.params) |param| {
-            try testing.expect(param.type.? != std.mem.Allocator);
+        inline for (info.param_types) |param_type| {
+            try testing.expect(param_type.? != std.mem.Allocator);
         }
     }
-    try testing.expectEqual(@as(usize, 2), @typeInfo(@TypeOf(Node.step)).@"fn".params.len);
+    try testing.expectEqual(@as(usize, 2), @typeInfo(@TypeOf(Node.step)).@"fn".param_types.len);
 }
 
 fn describe_init_error(err: node_module.InitError) u8 {

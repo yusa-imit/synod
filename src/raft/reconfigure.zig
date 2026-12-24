@@ -235,7 +235,7 @@ fn slot_ensure(node: *Node, peer: NodeId) void {
     const slot = node.progress_len;
     assert(slot < node.progress.len);
     assert(node.log.last_index().order(node.log.base.index) == .gt); // The conf entry is in it.
-    const before_entry: Index = @enumFromInt(@intFromEnum(node.log.last_index()) - 1);
+    const before_entry: Index = @fromBackingInt(@intCast(@backingInt(node.log.last_index()) - 1));
     node.progress[slot] = Progress.init(before_entry, node.config.inflight_max);
     node.peers[slot] = peer;
     const base = leader_module.records_base(node, slot);
@@ -270,9 +270,9 @@ fn is_peer(node: *const Node, peer: NodeId) bool {
 
 /// The position in the log of the last `conf_change` entry at or below `index`, or null.
 fn last_conf_at(node: *const Node, index: Index) ?u32 {
-    const base = @intFromEnum(node.log.base.index);
-    assert(@intFromEnum(index) >= base);
-    var at: u32 = @intCast(@intFromEnum(index) - base);
+    const base = @backingInt(node.log.base.index);
+    assert(@backingInt(index) >= base);
+    var at: u32 = @intCast(@backingInt(index) - base);
     assert(at <= node.log.count);
     for (0..node.log.count) |_| {
         if (at == 0) return null;

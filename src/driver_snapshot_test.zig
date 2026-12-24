@@ -228,7 +228,7 @@ const KvSm = struct {
 
     pub fn apply(sm: *KvSm, entry: *const Entry) StateMachine.ApplyError!void {
         if (sm.trace) |trace| trace.push(.apply);
-        const index = @intFromEnum(entry.index);
+        const index = @backingInt(entry.index);
         if (index != sm.applied_index + 1) {
             sm.out_of_order = true;
             return error.StateMachineFailed;
@@ -484,10 +484,10 @@ const Rig = struct {
 
     fn expect_confirmed(rig: *Rig) !void {
         const record = rig.store.snapshot orelse return error.TestUnexpectedResult;
-        const index = @intFromEnum(record.snapshot.index);
+        const index = @backingInt(record.snapshot.index);
         try testing.expectEqual(rig.sm.applied_index, index); // State as of `applied`, no later.
         try testing.expectEqual(record.snapshot.index, rig.status().snapshot_index);
-        const base = @intFromEnum(rig.driver.node.log.base.index);
+        const base = @backingInt(rig.driver.node.log.base.index);
         try testing.expectEqual(index - rig.spec.trailing, base); // index - trailing
         var copy: KvSm = .{ .trace = null };
         var reader = std.Io.Reader.fixed(record.snapshot.data);
@@ -526,10 +526,10 @@ const Rig = struct {
     /// Ticks until the state machine has applied everything the node committed.
     fn catch_up(rig: *Rig) !void {
         for (0..12) |_| {
-            if (rig.sm.applied_index == @intFromEnum(rig.status().commit_index)) return;
+            if (rig.sm.applied_index == @backingInt(rig.status().commit_index)) return;
             try rig.tick();
         }
-        try testing.expectEqual(@intFromEnum(rig.status().commit_index), rig.sm.applied_index);
+        try testing.expectEqual(@backingInt(rig.status().commit_index), rig.sm.applied_index);
     }
 };
 
@@ -589,7 +589,7 @@ test "driver snapshot: due saves, syncs, confirms, and the log base advances" {
     var last_snapshot: u64 = 0;
     for (0..60) |i| {
         try rig.put(i); // 61 entries through a 16-slot log: only compaction lets this finish.
-        const index = @intFromEnum(rig.store.base_index);
+        const index = @backingInt(rig.store.base_index);
         try testing.expect(index >= last_snapshot); // Never backwards.
         last_snapshot = index;
     }
@@ -613,7 +613,7 @@ test "driver snapshot: the first snapshot is taken at snap_min applied entries, 
         try rig.put(i);
     }
     const record = rig.store.snapshot.?;
-    try testing.expect(@intFromEnum(record.snapshot.index) >= rig.spec.snap_min);
+    try testing.expect(@backingInt(record.snapshot.index) >= rig.spec.snap_min);
     try testing.expectEqual(@as(u32, 1), rig.sm.snapshot_calls);
     try testing.expectEqual(record.snapshot.index, rig.status().snapshot_index);
 }
@@ -703,8 +703,8 @@ test "driver snapshot: automatic snapshots then a crash restore to the never-cra
         try testing.expectEqual(model.digest(), rig.sm.digest());
     }
     try testing.expect(rig.saves >= 2);
-    const snapshot_index = @intFromEnum(rig.store.base_index);
-    const committed = @intFromEnum(rig.status().commit_index);
+    const snapshot_index = @backingInt(rig.store.base_index);
+    const committed = @backingInt(rig.status().commit_index);
     try testing.expect(snapshot_index > 0 and snapshot_index <= committed);
 
     try rig.restart(testing.allocator);
@@ -769,8 +769,8 @@ fn expect_failed_stop(rig: *Rig) !void {
 
 test "driver snapshot: Fault names SnapshotTooLarge" {
     var found = false;
-    for (@typeInfo(Driver.Fault).error_set.?) |variant| {
-        found = found or std.mem.eql(u8, variant.name, "SnapshotTooLarge");
+    for (@typeInfo(Driver.Fault).error_set.error_names.?) |variant| {
+        found = found or std.mem.eql(u8, variant, "SnapshotTooLarge");
     }
     try testing.expect(found);
 }
@@ -980,7 +980,7 @@ test "driver snapshot: a snapshot record with index zero or term zero is StoreCo
         try rig.create(testing.allocator, spec_restart, &fx.configuration);
         defer rig.destroy(testing.allocator);
         _ = try preload(&rig, 0, 1);
-        @field(rig.store.snapshot.?.snapshot, field) = @enumFromInt(0);
+        @field(rig.store.snapshot.?.snapshot, field) = @fromBackingInt(0);
         try expect_boot_error(&rig, error.StoreCorrupt);
         try testing.expectEqual(@as(u32, 0), rig.sm.restore_calls); // Never restored from it.
     }
@@ -1100,7 +1100,7 @@ fn model_run(seed: u64) !void {
             else => {
                 if (rig.status().role != .leader) try rig.elect();
                 try rig.propose(op_data(&ops[op_count], random.int(u64)));
-                op_index[op_count] = @intFromEnum(rig.status().last_index);
+                op_index[op_count] = @backingInt(rig.status().last_index);
                 op_count += 1;
             },
         }

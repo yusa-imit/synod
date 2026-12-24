@@ -10,7 +10,7 @@ cluster/sentinel이 이 위로 이식될 예정이지만, 아래 "Status"에 나
 
 [![CI](https://github.com/yusa-imit/synod/workflows/CI/badge.svg)](https://github.com/yusa-imit/synod/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Zig](https://img.shields.io/badge/zig-0.16.0-orange.svg)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/zig-0.17.1-orange.svg)](https://ziglang.org)
 
 ---
 

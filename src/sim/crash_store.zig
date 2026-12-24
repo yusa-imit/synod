@@ -244,7 +244,7 @@ pub const CrashStore = struct {
         const length_before = last_of(&crash_store.live);
         try crash_store.live.save_snapshot(snapshot, configuration);
         const length_after = last_of(&crash_store.live);
-        const index: u64 = @intFromEnum(snapshot.index);
+        const index: u64 = @backingInt(snapshot.index);
         const suffix_kept = length_before > index and length_after == length_before;
         const bytes: u32 = @intCast(snapshot.data.len);
         if (!crash_store.make_room(0, bytes)) {
@@ -460,7 +460,7 @@ pub const CrashStore = struct {
     // -----------------------------------------------------------------------------------
 
     fn last_of(store: *const MemoryStore) u64 {
-        return @intFromEnum(store.base_index) + store.count;
+        return @backingInt(store.base_index) + store.count;
     }
 
     fn same_entry(a: Entry, b: Entry) bool {
@@ -475,18 +475,18 @@ pub const CrashStore = struct {
         length: u64,
         state: HardState,
     } {
-        var base: u64 = @intFromEnum(crash_store.durable.base_index);
+        var base: u64 = @backingInt(crash_store.durable.base_index);
         var length = last_of(&crash_store.durable);
         var state = crash_store.durable.hard_state;
         for (crash_store.ops[0..crash_store.ops_len]) |op| switch (op) {
             .append => |batch| {
                 const last = crash_store.journal_entries[batch.start + batch.len - 1];
-                length = @intFromEnum(last.index);
+                length = @backingInt(last.index);
             },
-            .truncate => |from| length = @intFromEnum(from) - 1,
+            .truncate => |from| length = @backingInt(from) - 1,
             .hard_state => |next| state = next,
             .snapshot => |snapshot_op| {
-                base = @intFromEnum(snapshot_op.index);
+                base = @backingInt(snapshot_op.index);
                 length = snapshot_op.length_after;
             },
         };
@@ -497,7 +497,7 @@ pub const CrashStore = struct {
     fn check_journal(crash_store: *const CrashStore) InvariantError!void {
         const live = &crash_store.live;
         const expected = crash_store.expected_tail();
-        if (@intFromEnum(live.base_index) != expected.base) return error.CrashStoreDiverged;
+        if (@backingInt(live.base_index) != expected.base) return error.CrashStoreDiverged;
         if (last_of(live) != expected.length) return error.CrashStoreDiverged;
         if (!live.hard_state.eql(&expected.state)) return error.CrashStoreDiverged;
         try crash_store.check_last_snapshot();
@@ -555,28 +555,28 @@ pub const CrashStore = struct {
                 .append => |batch| {
                     const entries = crash_store.journal_entries[batch.start..][0..batch.len];
                     for (entries) |entry| {
-                        const index: u64 = @intFromEnum(entry.index);
+                        const index: u64 = @backingInt(entry.index);
                         if (index >= later_min or index <= base) continue;
                         if (!same_entry(live.entries[index - base - 1], entry)) {
                             return error.CrashStoreDiverged;
                         }
                         checked += 1;
                     }
-                    later_min = @min(later_min, @intFromEnum(entries[0].index));
+                    later_min = @min(later_min, @backingInt(entries[0].index));
                 },
-                .truncate => |from| later_min = @min(later_min, @intFromEnum(from)),
+                .truncate => |from| later_min = @min(later_min, @backingInt(from)),
                 .hard_state => {},
                 .snapshot => |snapshot_op| {
                     // A snapshot that does not hold its term drops everything above it.
                     if (snapshot_op.suffix_kept) continue;
-                    later_min = @min(later_min, @intFromEnum(snapshot_op.index) + 1);
+                    later_min = @min(later_min, @backingInt(snapshot_op.index) + 1);
                 },
             }
         }
         const kept_end = @min(last_of(durable), later_min - 1);
         const kept: u64 = if (kept_end > base) kept_end - base else 0;
         if (kept > 0) {
-            const skip: usize = @intCast(base - @intFromEnum(durable.base_index));
+            const skip: usize = @intCast(base - @backingInt(durable.base_index));
             const durable_kept = durable.entries[skip..][0..@intCast(kept)];
             for (durable_kept, live.entries[0..@intCast(kept)]) |old, entry| {
                 if (!same_entry(entry, old)) return error.CrashStoreDiverged;

@@ -43,11 +43,11 @@ const Term = types.Term;
 const gpa = testing.allocator;
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn term(value: u64) Term {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn entry(index: u64, term_value: u64, data: []const u8) Entry {
@@ -56,7 +56,11 @@ fn entry(index: u64, term_value: u64, data: []const u8) Entry {
 
 /// A hard state: term, vote (a node id, 0 = none) and commit index.
 fn hs(term_value: u64, vote: u64, commit: u64) HardState {
-    return .{ .term = term(term_value), .vote = @enumFromInt(vote), .commit_index = idx(commit) };
+    return .{
+        .term = term(term_value),
+        .vote = @fromBackingInt(@intCast(vote)),
+        .commit_index = idx(commit),
+    };
 }
 
 const Params = struct {
@@ -694,7 +698,7 @@ fn draw_op(prng: *Prng, live: *const Log) Op {
         }
         return batch;
     }
-    const commit: u64 = @intFromEnum(live.hard_state.commit_index);
+    const commit: u64 = @backingInt(live.hard_state.commit_index);
     if (roll < 70 or live.len + 3 > model_cap) {
         const span = live.len + 1 - commit; // Candidates commit + 1 ..= len + 1.
         return .{ .truncate = @intCast(commit + 1 + prng.uint_less_than(span)) };
@@ -710,7 +714,7 @@ fn draw_op(prng: *Prng, live: *const Log) Op {
 fn apply_to_store(log: LogStore, op: Op) LogStore.WriteError!void {
     switch (op) {
         .append => |batch| {
-            const first: u64 = @intFromEnum(log.last_index()) + 1;
+            const first: u64 = @backingInt(log.last_index()) + 1;
             var entries: [3]Entry = undefined;
             for (0..batch.len) |at| {
                 entries[at] = entry(first + at, batch.terms[at], batch.bytes[at..][0..1]);

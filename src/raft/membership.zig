@@ -86,7 +86,7 @@ pub fn encode(change: *const ConfChange, out: []u8) u32 {
     };
     for (lists) |list| {
         for (list) |id| {
-            std.mem.writeInt(u64, out[at..][0..8], @intFromEnum(id), .little);
+            std.mem.writeInt(u64, out[at..][0..8], @backingInt(id), .little);
             at += 8;
         }
     }
@@ -116,7 +116,7 @@ pub fn decode(
 
     for (0..ids_count) |i| {
         const raw = std.mem.readInt(u64, bytes[prefix_bytes + 8 * i ..][0..8], .little);
-        ids[i] = @enumFromInt(raw);
+        ids[i] = @fromBackingInt(@intCast(raw));
     }
     const configuration: Configuration = .{
         .voters = ids[0..counts[0]],

@@ -140,13 +140,13 @@ pub const MemoryStore = struct {
         if (self.count > self.entries.len) return error.CountOverCapacity;
         if (self.data_used > self.data.len) return error.DataOverCapacity;
         var offset: usize = 0;
-        var term_floor: u64 = @intFromEnum(self.base_term);
+        var term_floor: u64 = @backingInt(self.base_term);
         for (self.entries[0..self.count], 0..) |entry, position| {
-            const expected = @intFromEnum(self.base_index) + 1 + position;
-            if (@intFromEnum(entry.index) != expected) return error.EntryIndexGap;
+            const expected = @backingInt(self.base_index) + 1 + position;
+            if (@backingInt(entry.index) != expected) return error.EntryIndexGap;
             if (entry.term == Term.zero) return error.EntryTermInvalid;
-            if (@intFromEnum(entry.term) < term_floor) return error.EntryTermInvalid;
-            term_floor = @intFromEnum(entry.term);
+            if (@backingInt(entry.term) < term_floor) return error.EntryTermInvalid;
+            term_floor = @backingInt(entry.term);
             if (@intFromPtr(entry.data.ptr) != @intFromPtr(self.data.ptr) + offset) {
                 return error.EntryDataMisplaced;
             }
@@ -180,8 +180,8 @@ pub const MemoryStore = struct {
 
     pub fn last_index(self: *MemoryStore) Index {
         assert(self.count <= self.entries.len);
-        const last = @intFromEnum(self.base_index) + self.count;
-        return @enumFromInt(last);
+        const last = @backingInt(self.base_index) + self.count;
+        return @fromBackingInt(@intCast(last));
     }
 
     /// Precondition: `entries` continue the log (`entries[0].index == last_index().next()`) and
@@ -212,7 +212,7 @@ pub const MemoryStore = struct {
     pub fn truncate(self: *MemoryStore, from: Index) LogStore.UpdateError!void {
         assert(from.order(self.base_index) == .gt);
         assert(from.order(self.last_index().next()) != .gt);
-        const keep: u32 = @intCast(@intFromEnum(from) - @intFromEnum(self.base_index) - 1);
+        const keep: u32 = @intCast(@backingInt(from) - @backingInt(self.base_index) - 1);
         assert(keep <= self.count);
         if (keep < self.count) {
             const start = @intFromPtr(self.entries[keep].data.ptr) - @intFromPtr(self.data.ptr);
@@ -226,7 +226,7 @@ pub const MemoryStore = struct {
     pub fn get(self: *MemoryStore, index: Index) LogStore.ReadError!Entry {
         assert(index.order(self.base_index) == .gt);
         assert(index.order(self.last_index()) != .gt);
-        const position = @intFromEnum(index) - @intFromEnum(self.base_index) - 1;
+        const position = @backingInt(index) - @backingInt(self.base_index) - 1;
         const found = self.entries[position];
         assert(found.index == index);
         return found;
@@ -300,14 +300,14 @@ pub const MemoryStore = struct {
     fn holds_term(self: *MemoryStore, index: Index, term_value: Term) bool {
         if (index.order(self.last_index()) == .gt) return false;
         assert(index.order(self.base_index) == .gt);
-        const position = @intFromEnum(index) - @intFromEnum(self.base_index) - 1;
+        const position = @backingInt(index) - @backingInt(self.base_index) - 1;
         return self.entries[position].term == term_value;
     }
 
     /// Drops entries `<= index`, sliding the rest (and their bytes) to the front. Precondition:
     /// `index` in `base_index + 1 ..= last_index()`.
     fn compact_to(self: *MemoryStore, index: Index) void {
-        const drop: u32 = @intCast(@intFromEnum(index) - @intFromEnum(self.base_index));
+        const drop: u32 = @intCast(@backingInt(index) - @backingInt(self.base_index));
         assert(drop >= 1);
         assert(drop <= self.count);
         const count_before = self.count;

@@ -349,7 +349,7 @@ test "kv: drain returns the records in apply order once, then nothing" {
     const records = rig.kv.drain();
     try testing.expectEqual(@as(usize, 3), records.len);
     for (records, commands, 2..) |record, command, index| {
-        try testing.expectEqual(@as(u64, index), @intFromEnum(record.index));
+        try testing.expectEqual(@as(u64, index), @backingInt(record.index));
         try testing.expectEqual(@as(?Command, command), record.command);
     }
     try testing.expectEqual(@as(usize, 0), rig.kv.drain().len);
@@ -491,7 +491,7 @@ test "workload: put_percent 100 draws only puts of a nonzero value, 0 only gets,
         try rig.init(gpa, options, 4, 21);
         defer rig.deinit(gpa);
 
-        var key_seen = [_]bool{false} ** 4;
+        var key_seen: [4]bool = @splat(false);
         for (0..200) |_| {
             const command = try rig.draw_some();
             try testing.expectEqual(percent == 100, command.kind == .put);
@@ -832,7 +832,7 @@ test "workload: a scripted correct run passes the checker, a forged read fails i
     try rig.init(gpa, options, 64, 61);
     defer rig.deinit(gpa);
 
-    var server = [_]u64{0} ** 4; // a trivially sequential server on node 0
+    var server: [4]u64 = @splat(0); // a trivially sequential server on node 0
     var event: u64 = 0;
     for (0..40) |step| {
         const command = (try rig.draw()) orelse return error.TestUnexpectedResult;

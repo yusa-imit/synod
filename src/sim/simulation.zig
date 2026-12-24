@@ -705,7 +705,7 @@ pub const Simulation = struct {
                 const message = simulation.network.pop_due() orelse return;
                 const target = message.header().to;
                 assert(target != .none);
-                const slot: u8 = @intCast(@intFromEnum(target) - 1);
+                const slot: u8 = @intCast(@backingInt(target) - 1);
                 assert(slot < simulation.options.nodes_count);
                 if (simulation.nodes[slot].down) return simulation.network.drop_down();
                 simulation.nodes[slot].driver.receive(io, message) catch |err| {
@@ -785,7 +785,7 @@ pub const Simulation = struct {
         sim_node.fba.reset();
         sim_node.kv.reset(); // The state machine is volatile: registers and undrained applies go.
         var config = simulation.options.raft;
-        config.id = @enumFromInt(@as(u64, slot) + 1);
+        config.id = @fromBackingInt(@intCast(@as(u64, slot) + 1));
         sim_node.restart_at_ms = null;
         simulation.driver_start(io, slot, &config) catch |err| switch (err) {
             // The planted store reverted a hard state below its own log: the node detects the
@@ -981,7 +981,7 @@ pub const Simulation = struct {
             try simulation.checker.applied(slot, record.index, record.entry_fingerprint);
             try simulation.workload.applied(slot, record, simulation.events);
             simulation.applied_total += 1;
-            const words = [3]u64{ slot, @intFromEnum(record.index), record.entry_fingerprint };
+            const words = [3]u64{ slot, @backingInt(record.index), record.entry_fingerprint };
             simulation.applied_digest = std.hash.Wyhash.hash(
                 simulation.applied_digest,
                 std.mem.asBytes(&words),
@@ -1007,13 +1007,13 @@ pub const Simulation = struct {
             }
             const node_status = sim_node.driver.node.status();
             const words = [7]u64{
-                @intFromEnum(node_status.role),
-                @intFromEnum(node_status.term),
-                @intFromEnum(node_status.vote),
-                @intFromEnum(node_status.leader),
-                @intFromEnum(node_status.commit_index),
-                @intFromEnum(node_status.applied_index),
-                @intFromEnum(node_status.last_index),
+                @backingInt(node_status.role),
+                @backingInt(node_status.term),
+                @backingInt(node_status.vote),
+                @backingInt(node_status.leader),
+                @backingInt(node_status.commit_index),
+                @backingInt(node_status.applied_index),
+                @backingInt(node_status.last_index),
             };
             hasher.update(std.mem.asBytes(&words));
         }
@@ -1026,7 +1026,7 @@ pub const Simulation = struct {
     fn node_build(simulation: *Simulation, io: Io, gpa: Allocator, slot: u8) Error!void {
         assert(slot < simulation.options.nodes_count);
         var config = simulation.options.raft;
-        config.id = @enumFromInt(@as(u64, slot) + 1);
+        config.id = @fromBackingInt(@intCast(@as(u64, slot) + 1));
         const sim_node = &simulation.nodes[slot];
 
         const buffer_bytes: usize = @intCast(Driver.init_bytes_max(&config));
@@ -1070,11 +1070,11 @@ pub const Simulation = struct {
         config: *const raft.Config,
     ) Error!void {
         assert(config.id != .none);
-        assert(@intFromEnum(config.id) == @as(u64, slot) + 1);
+        assert(@backingInt(config.id) == @as(u64, slot) + 1);
         const sim_node = &simulation.nodes[slot];
         var voters: [nodes_max]NodeId = undefined;
         const count = simulation.options.nodes_count;
-        for (voters[0..count], 0..) |*voter, at| voter.* = @enumFromInt(at + 1);
+        for (voters[0..count], 0..) |*voter, at| voter.* = @fromBackingInt(@intCast(at + 1));
         const configuration: types.Configuration = .{
             .voters = voters[0..count],
             .voters_outgoing = &.{},

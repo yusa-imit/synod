@@ -42,15 +42,15 @@ const MessageKind = types.MessageKind;
 // ---------------------------------------------------------------------------------------
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn term(value: u64) Term {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn node(value: u64) NodeId {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn test_entry(index: u64, term_value: u64) Entry {
@@ -91,7 +91,7 @@ fn expect_vtable_fields(comptime X: type, comptime expected: []const []const u8)
         // Every entry is a function pointer whose first parameter is the erased `*anyopaque`.
         const field_type = @FieldType(X.VTable, name);
         const function = @typeInfo(@typeInfo(field_type).pointer.child).@"fn";
-        try testing.expect(function.params[0].type.? == *anyopaque);
+        try testing.expect(function.param_types[0].? == *anyopaque);
     }
 }
 
@@ -144,7 +144,7 @@ test "interfaces: named error sets have exactly the declared variants" {
 
 const Recorder = struct {
     sent: u32 = 0,
-    to: [4]NodeId = [_]NodeId{.none} ** 4,
+    to: [4]NodeId = @splat(.none),
     last_kind: ?MessageKind = null,
     last_term: Term = .zero,
     last_message: ?*const Message = null,
@@ -430,8 +430,8 @@ test "rng: seeded draws stay below the bound over ten thousand calls" {
 }
 
 test "rng: evenly spaced draws fill every bucket evenly (deterministic uniformity)" {
-    var counts8 = [_]u32{0} ** 8;
-    var counts10 = [_]u32{0} ** 10;
+    var counts8: [8]u32 = @splat(0);
+    var counts10: [10]u32 = @splat(0);
     var stride8: StrideRng = .{};
     var stride10: StrideRng = .{};
     const rng8 = Rng.init(&stride8);
@@ -511,18 +511,18 @@ const StubStore = struct {
         try self.write_fault();
         if (self.last - self.base + entries.len > self.capacity) return error.StoreFull;
         assert(self.last + entries.len < slots_max);
-        for (entries) |entry| self.entries[@intFromEnum(entry.index)] = entry;
+        for (entries) |entry| self.entries[@backingInt(entry.index)] = entry;
         self.last += entries.len;
     }
 
     pub fn truncate(self: *StubStore, from: Index) UpdateError!void {
         try self.update_fault();
-        self.last = @intFromEnum(from) - 1;
+        self.last = @backingInt(from) - 1;
     }
 
     pub fn get(self: *StubStore, index: Index) ReadError!Entry {
         try self.read_fault();
-        return self.entries[@intFromEnum(index)];
+        return self.entries[@backingInt(index)];
     }
 
     pub fn last_index(self: *StubStore) Index {
@@ -545,7 +545,7 @@ const StubStore = struct {
         configuration: *const Configuration,
     ) WriteError!void {
         try self.write_fault();
-        const index = @intFromEnum(snapshot.index);
+        const index = @backingInt(snapshot.index);
         const compaction = index <= self.last and self.entries[index].term == snapshot.term;
         if (!compaction) self.last = index;
         self.base = index;

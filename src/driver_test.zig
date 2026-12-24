@@ -171,8 +171,8 @@ const RecSm = struct {
         if (self.fail) return error.StateMachineFailed;
         assert(self.len < applied_max and entry.data.len <= 8);
         var record: Applied = .{
-            .index = @intFromEnum(entry.index),
-            .term = @intFromEnum(entry.term),
+            .index = @backingInt(entry.index),
+            .term = @backingInt(entry.term),
             .len = @intCast(entry.data.len),
             .data = @splat(0),
         };
@@ -448,7 +448,7 @@ const Cluster = struct {
     fn deliver(cluster: *Cluster, packet: *const Packet) !void {
         var buffer: [entries_per]Entry = undefined;
         const message = packet.view(&buffer);
-        const to = @intFromEnum(message.header().to);
+        const to = @backingInt(message.header().to);
         try testing.expect(to >= 1 and to <= 3);
         try cluster.peers[to - 1].receive(&message);
     }
@@ -513,7 +513,7 @@ test "driver: three drivers elect one leader and apply the same 100 entries in o
         try leader.propose(value_bytes(&buffer, @intCast(value)));
         try cluster.drain();
     }
-    try testing.expectEqual(@as(u64, proposals + 1), @intFromEnum(leader.status().last_index));
+    try testing.expectEqual(@as(u64, proposals + 1), @backingInt(leader.status().last_index));
     try cluster.run_until_applied(proposals + 1);
 
     var leaders: u32 = 0;
@@ -549,7 +549,7 @@ test "driver: phase_ready vetoes a send or apply while the store is unsynced" {
 test "driver: phase_ordered accepts a non-decreasing phase and refuses a step back" {
     for (std.meta.tags(raft.Effect.Phase)) |previous| {
         for (std.meta.tags(raft.Effect.Phase)) |next| {
-            const forward = @intFromEnum(next) >= @intFromEnum(previous);
+            const forward = @backingInt(next) >= @backingInt(previous);
             try testing.expectEqual(forward, driver_module.phase_ordered(previous, next));
         }
     }
@@ -737,7 +737,7 @@ test "driver: a restart over the same store re-applies the whole committed log i
 
     const peer = &cluster.peers[if (leader == &cluster.peers[1]) 2 else 1];
     const saved = peer.store.hard_state;
-    const commit: u32 = @intCast(@intFromEnum(saved.commit_index));
+    const commit: u32 = @intCast(@backingInt(saved.commit_index));
     try testing.expectEqual(@as(u32, proposals + 1), commit);
     var before: RecSm = .{ .trace = &peer.trace, .len = peer.sm.len };
     before.applied = peer.sm.applied;
@@ -927,13 +927,13 @@ test "driver: a leader refuses oversized and over-capacity proposals without wri
     try testing.expectError(error.ProposeTooLarge, leader.driver.propose(testing.io, &big));
     try expect_leader_untouched(leader, before);
 
-    const room: u32 = 8 - @as(u32, @intCast(@intFromEnum(before.last_index)));
+    const room: u32 = 8 - @as(u32, @intCast(@backingInt(before.last_index)));
     for (0..room) |_| try leader.propose("abcd"); // Fills every slot.
     const full = leader.status();
     leader.trace.len = 0;
     try testing.expectError(error.ProposeLogFull, leader.driver.propose(testing.io, "abcd"));
     try expect_leader_untouched(leader, full);
-    try testing.expectEqual(@as(u64, 8), @intFromEnum(full.last_index));
+    try testing.expectEqual(@as(u64, 8), @backingInt(full.last_index));
 }
 
 fn expect_leader_untouched(leader: *Peer, before: raft.Status) !void {

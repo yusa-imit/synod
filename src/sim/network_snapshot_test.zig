@@ -46,8 +46,8 @@ const Owned = struct {
         return .{ .install_snapshot = .{
             .header = fx.header(owned.from, owned.to, 3),
             .snapshot = .{
-                .index = @enumFromInt(owned.index),
-                .term = @enumFromInt(2),
+                .index = @fromBackingInt(@intCast(owned.index)),
+                .term = @fromBackingInt(2),
                 .data = owned.data[0..owned.data_len],
             },
             .configuration = .{
@@ -69,8 +69,8 @@ fn owned_of(from: u64, to: u64, index: u64, fill: u8, data_len: usize) Owned {
     owned.voters_len = 3;
     owned.outgoing_len = 0;
     owned.learners_len = 1;
-    for (0..3) |at| owned.voters[at] = @enumFromInt(at + 1);
-    owned.learners[0] = @enumFromInt(4);
+    for (0..3) |at| owned.voters[at] = @fromBackingInt(@intCast(at + 1));
+    owned.learners[0] = @fromBackingInt(4);
     return owned;
 }
 
@@ -127,8 +127,8 @@ test "network snapshot: the network owns a copy, so mutating the source changes 
     const reference = owned; // the bytes as sent
     rig.network.send(&sent);
     @memset(&owned.data, 0xEE);
-    owned.voters[0] = @enumFromInt(7);
-    owned.learners[0] = @enumFromInt(7);
+    owned.voters[0] = @fromBackingInt(7);
+    owned.learners[0] = @fromBackingInt(7);
     rig.advance(5);
     const got = rig.network.pop_due() orelse return error.TestUnexpectedResult;
     try testing.expect(snapshot_eql(&reference.build(), got));
@@ -146,9 +146,9 @@ test "network snapshot: bytes at snapshot_bytes_max and a full set of node ids s
     owned.outgoing_len = 7;
     owned.learners_len = 7;
     for (0..7) |at| {
-        owned.voters[at] = @enumFromInt(at + 1);
-        owned.outgoing[at] = @enumFromInt(at + 11);
-        owned.learners[at] = @enumFromInt(at + 21);
+        owned.voters[at] = @fromBackingInt(@intCast(at + 1));
+        owned.outgoing[at] = @fromBackingInt(@intCast(at + 11));
+        owned.learners[at] = @fromBackingInt(@intCast(at + 21));
     }
     try testing.expectEqual(@as(usize, ids_max), owned.voters_len + owned.outgoing_len + 7);
     const sent = owned.build();
