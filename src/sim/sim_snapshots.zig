@@ -89,11 +89,11 @@ pub const Tracker = struct {
     ) Change {
         assert(slot < nodes_max);
         const seen = tracker.snapshot_seen[slot];
-        assert(@intFromEnum(snapshot_index) >= seen);
+        assert(@backingInt(snapshot_index) >= seen);
         const restored = kv.restores != tracker.restores_seen[slot];
         tracker.restores_seen[slot] = kv.restores;
-        tracker.snapshot_seen[slot] = @intFromEnum(snapshot_index);
-        if (@intFromEnum(snapshot_index) == seen) {
+        tracker.snapshot_seen[slot] = @backingInt(snapshot_index);
+        if (@backingInt(snapshot_index) == seen) {
             assert(!restored); // A restore of a stale or equal snapshot is not an install.
             return .none;
         }
@@ -138,7 +138,7 @@ pub const Tracker = struct {
         kv: *const KvStateMachine,
     ) invariants.Violation!void {
         assert(slot < nodes_max);
-        tracker.snapshot_seen[slot] = @intFromEnum(status.snapshot_index);
+        tracker.snapshot_seen[slot] = @backingInt(status.snapshot_index);
         tracker.restores_seen[slot] = kv.restores;
         if (status.snapshot_index == .zero) return;
 

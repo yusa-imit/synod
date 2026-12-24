@@ -62,8 +62,8 @@ pub fn pre_vote_grantable(
 
 /// The term after `current`. Precondition: `current` is below the largest term.
 pub fn term_next(current: Term) Term {
-    assert(@intFromEnum(current) < std.math.maxInt(u64));
-    const result: Term = @enumFromInt(@intFromEnum(current) + 1);
+    assert(@backingInt(current) < std.math.maxInt(u64));
+    const result: Term = @fromBackingInt(@intCast(@backingInt(current) + 1));
     assert(result.order(current) == .gt);
     return result;
 }

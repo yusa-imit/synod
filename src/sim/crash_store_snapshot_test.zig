@@ -31,7 +31,7 @@ const Snapshot = types.Snapshot;
 const gpa = testing.allocator;
 const Prng = @import("prng.zig").Prng;
 
-const voters = [_]types.NodeId{ @enumFromInt(1), @enumFromInt(2), @enumFromInt(3) };
+const voters = [_]types.NodeId{ @fromBackingInt(1), @fromBackingInt(2), @fromBackingInt(3) };
 const configuration: Configuration = .{
     .voters = &voters,
     .voters_outgoing = &.{},
@@ -39,15 +39,15 @@ const configuration: Configuration = .{
 };
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn entry(index: u64) Entry {
-    return .{ .index = idx(index), .term = @enumFromInt(1), .kind = .normal, .data = "e" };
+    return .{ .index = idx(index), .term = @fromBackingInt(1), .kind = .normal, .data = "e" };
 }
 
 fn snapshot_at(index: u64, data: []const u8) Snapshot {
-    return .{ .index = idx(index), .term = @enumFromInt(1), .data = data };
+    return .{ .index = idx(index), .term = @fromBackingInt(1), .data = data };
 }
 
 fn make(target: *CrashStore, fault: CrashStore.Fault) !void {

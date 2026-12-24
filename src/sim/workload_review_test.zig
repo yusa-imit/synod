@@ -147,7 +147,7 @@ test "workload: a corrupt record is WorkloadInvariant, whatever it sits on" {
     try testing.expectError(error.WorkloadInvariant, rig.workload.applied(0, &corrupt, 4));
 
     rig.workload.invoked(&command, fx.invocation(0, 2, 10));
-    corrupt.index = @enumFromInt(2);
+    corrupt.index = @fromBackingInt(2);
     try testing.expectError(error.WorkloadInvariant, rig.workload.applied(0, &corrupt, 11));
     try rig.workload.check_invariants();
 }
@@ -250,7 +250,7 @@ test "kv: check_invariants returns KvInvariant for a bad len, key, index or tabl
     try kv.check_invariants();
     kv.records[0].index = types.Index.zero;
     try testing.expectError(error.KvInvariant, kv.check_invariants());
-    kv.records[0].index = @enumFromInt(4);
+    kv.records[0].index = @fromBackingInt(4);
     try kv.check_invariants();
 
     const values_all = kv.values;

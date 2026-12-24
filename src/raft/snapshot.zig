@@ -42,8 +42,8 @@ pub fn emit_due(node: *Node) void {
     if (node.snapshot_pending != .zero) return;
     if (node.config.snapshot_entries_min == 0) return; // Compaction off (see `Config`).
 
-    const base = @intFromEnum(node.log.base.index);
-    const applied = @intFromEnum(node.applied_index);
+    const base = @backingInt(node.log.base.index);
+    const applied = @backingInt(node.applied_index);
     if (applied -| base < node.config.snapshot_entries_min) return;
 
     assert(applied > base); // `snapshot_entries_min >= 1`.
@@ -75,9 +75,9 @@ pub fn saved(node: *Node, index: Index) error{SnapshotUnexpected}!void {
     node.effects_len = 0;
     node.snapshot_pending = .zero;
     node.snapshot_index = index;
-    const keep_from = @intFromEnum(index) -| node.config.snapshot_trailing;
-    const through = @max(@intFromEnum(node.log.base.index), keep_from);
-    compact(node, @enumFromInt(through));
+    const keep_from = @backingInt(index) -| node.config.snapshot_trailing;
+    const through = @max(@backingInt(node.log.base.index), keep_from);
+    compact(node, @fromBackingInt(@intCast(through)));
     assert(node.log.base.index.order(node.snapshot_index) != .gt);
     assert(node.effects_len == 0); // ADR-009: the driver asserts this step's Effects empty.
 }
@@ -134,7 +134,7 @@ pub fn step_install(
 
     try conf_check(node, &request.configuration);
     if (head.term.order(node.term) == .lt) return reply(node, head.from, .zero);
-    if (@intFromEnum(request.snapshot.index) == std.math.maxInt(u64)) return;
+    if (@backingInt(request.snapshot.index) == std.math.maxInt(u64)) return;
 
     const leader_before = node.leader;
     const bumped = head.term.order(node.term) == .gt;

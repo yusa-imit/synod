@@ -50,8 +50,8 @@ fn settle(simulation: *Simulation) !u8 {
     try simulation.run_until(io, 4_000);
     for (three) |slot| {
         const status = simulation.status(slot).?;
-        try testing.expectEqual(@as(u64, 2), @intFromEnum(status.commit_index));
-        try testing.expectEqual(@as(u64, 2), @intFromEnum(status.applied_index));
+        try testing.expectEqual(@as(u64, 2), @backingInt(status.commit_index));
+        try testing.expectEqual(@as(u64, 2), @backingInt(status.applied_index));
     }
     return leader;
 }
@@ -96,7 +96,7 @@ test "simulation: a scripted crash takes a follower down and drops what is sent 
     try testing.expectEqual(@as(u64, 3), index);
     try simulation.run_until(io, 6_000);
     for ([_]u8{ leader, survivor }) |slot| {
-        try testing.expectEqual(@as(u64, 3), @intFromEnum(simulation.status(slot).?.commit_index));
+        try testing.expectEqual(@as(u64, 3), @backingInt(simulation.status(slot).?.commit_index));
     }
     try testing.expect(simulation.status(victim) == null);
     const later = simulation.stats();
@@ -131,8 +131,8 @@ test "simulation: restart rebuilds a follower from its store and it catches up" 
     // (`restarted`), otherwise the repeat apply would be StateMachineSafety.
     try simulation.run_until(io, 6_000);
     const caught = simulation.status(victim).?;
-    try testing.expectEqual(@as(u64, 2), @intFromEnum(caught.commit_index));
-    try testing.expectEqual(@as(u64, 2), @intFromEnum(caught.applied_index));
+    try testing.expectEqual(@as(u64, 2), @backingInt(caught.commit_index));
+    try testing.expectEqual(@as(u64, 2), @backingInt(caught.applied_index));
     try testing.expect(simulation.stats().applied >= applied_before + 2);
     try testing.expectEqual(@as(u32, 1), fx.leaders_among(&simulation, &three));
     try fx.check_all(&simulation);
@@ -144,13 +144,13 @@ test "simulation: after the leader crashes a new one leads and the old one rejoi
     try simulation.init(io, gpa, &options);
     defer simulation.deinit(io, gpa);
     const old = try settle(&simulation);
-    const old_term = @intFromEnum(simulation.status(old).?.term);
+    const old_term = @backingInt(simulation.status(old).?.term);
 
     simulation.crash(io, old);
     try simulation.run_until(io, 8_000);
     const successor = fx.leader_among(&simulation, &three) orelse return error.NoNewLeader;
     try testing.expect(successor != old);
-    try testing.expect(@intFromEnum(simulation.status(successor).?.term) > old_term);
+    try testing.expect(@backingInt(simulation.status(successor).?.term) > old_term);
     const index = try fx.propose_to_leader(io, &simulation, &three, "after");
     try simulation.run_until(io, 9_000);
     try testing.expect(simulation.status(old) == null); // Down all along.
@@ -161,8 +161,8 @@ test "simulation: after the leader crashes a new one leads and the old one rejoi
     try testing.expect(simulation.status(old).?.role != .leader);
     for (three) |slot| {
         const status = simulation.status(slot).?;
-        try testing.expectEqual(index, @intFromEnum(status.commit_index)); // Nothing lost.
-        try testing.expectEqual(index, @intFromEnum(status.applied_index));
+        try testing.expectEqual(index, @backingInt(status.commit_index)); // Nothing lost.
+        try testing.expectEqual(index, @backingInt(status.applied_index));
     }
     try testing.expect(simulation.stats().leader_terms >= 2);
     try fx.check_all(&simulation);
@@ -188,8 +188,8 @@ test "simulation: a whole-cluster crash loses nothing that was committed" {
     try testing.expectEqual(@as(u32, 1), fx.leaders_among(&simulation, &three));
     for (three) |slot| {
         const status = simulation.status(slot).?;
-        try testing.expect(@intFromEnum(status.commit_index) >= 2);
-        try testing.expect(@intFromEnum(status.last_index) >= 2);
+        try testing.expect(@backingInt(status.commit_index) >= 2);
+        try testing.expect(@backingInt(status.last_index) >= 2);
         try testing.expectEqual(status.commit_index, status.applied_index);
     }
     try testing.expectEqual(@as(u32, 3), simulation.stats().restarts);

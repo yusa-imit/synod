@@ -84,7 +84,7 @@ const Harness = struct {
 
     fn init(h: *Harness, node_config: Config, restore: *const Restore) !void {
         h.applied_seen = 0;
-        h.commit_seen = @intFromEnum(restore.hard_state.commit_index);
+        h.commit_seen = @backingInt(restore.hard_state.commit_index);
         try h.rig.init_fixed(testing.allocator, node_config, restore, 0); // Timeout t = 10.
     }
 
@@ -102,7 +102,7 @@ const Harness = struct {
                 try testing.expect(batch.len > 0);
                 for (batch) |item| {
                     h.applied_seen += 1;
-                    try testing.expectEqual(h.applied_seen, @intFromEnum(item.index));
+                    try testing.expectEqual(h.applied_seen, @backingInt(item.index));
                     const ours = node.entries()[@intCast(h.applied_seen - 1)];
                     try testing.expectEqual(ours.term, item.term);
                     try testing.expectEqualSlices(u8, ours.data, item.data);
@@ -111,11 +111,11 @@ const Harness = struct {
             else => {},
         };
         const status = node.status();
-        const commit = @intFromEnum(status.commit_index);
+        const commit = @backingInt(status.commit_index);
         try testing.expect(commit >= h.commit_seen);
         h.commit_seen = commit;
         try testing.expect(status.applied_index.order(status.commit_index) != .gt);
-        try testing.expectEqual(h.applied_seen, @intFromEnum(status.applied_index));
+        try testing.expectEqual(h.applied_seen, @backingInt(status.applied_index));
     }
 };
 
@@ -151,14 +151,14 @@ fn elect(h: *Harness, grants: []const u64) !Effects {
         try testing.expect(guard < 40);
         _ = try tick(h);
     }
-    const would_be = @intFromEnum(h.rig.node.status().term) + 1;
+    const would_be = @backingInt(h.rig.node.status().term) + 1;
     var used: usize = 0;
     while (h.rig.node.status().role == .pre_candidate) : (used += 1) {
         try testing.expect(used < grants.len);
         _ = try recv(h, fixtures.pre_vote_response(grants[used], 1, would_be, true));
     }
     try testing.expectEqual(Role.candidate, h.rig.node.status().role);
-    const at = @intFromEnum(h.rig.node.status().term);
+    const at = @backingInt(h.rig.node.status().term);
     var effects: Effects = .{ .items = &.{} };
     used = 0;
     while (h.rig.node.status().role == .candidate) : (used += 1) {
@@ -724,7 +724,7 @@ const Reference = struct {
                     r.pending[r.pending_len] = .{
                         .peer = peer,
                         .id = request.round,
-                        .prev = @intFromEnum(request.prev_log_index),
+                        .prev = @backingInt(request.prev_log_index),
                         .last = last_of(request),
                     };
                     r.pending_len += 1;

@@ -166,13 +166,13 @@ pub fn restore_validate(config: *const Config, restore: *const Restore) InitErro
     if (hard_state.vote != .none and hard_state.term == .zero) return error.RestoreInconsistent;
     if ((base.index == .zero) != (base.term == .zero)) return error.RestoreInconsistent;
     if (base.term.order(hard_state.term) == .gt) return error.RestoreInconsistent;
-    if (@intFromEnum(base.index) > std.math.maxInt(u64) - restore.entries.len) {
+    if (@backingInt(base.index) > std.math.maxInt(u64) - restore.entries.len) {
         return error.RestoreInconsistent;
     }
     var previous_term: Term = base.term;
     for (restore.entries, 1..) |entry, offset| {
         if (entry.kind == .conf_change) try reconfigure.entry_check(config, entry.data);
-        if (@intFromEnum(entry.index) != @intFromEnum(base.index) + offset) {
+        if (@backingInt(entry.index) != @backingInt(base.index) + offset) {
             return error.RestoreInconsistent;
         }
         if (entry.term == .zero) return error.RestoreInconsistent;
@@ -180,9 +180,9 @@ pub fn restore_validate(config: *const Config, restore: *const Restore) InitErro
         if (entry.term.order(hard_state.term) == .gt) return error.RestoreInconsistent;
         previous_term = entry.term;
     }
-    const last = @intFromEnum(base.index) + restore.entries.len;
-    if (@intFromEnum(hard_state.commit_index) > last) return error.RestoreInconsistent;
-    assert(@intFromEnum(hard_state.commit_index) <= last);
+    const last = @backingInt(base.index) + restore.entries.len;
+    if (@backingInt(hard_state.commit_index) > last) return error.RestoreInconsistent;
+    assert(@backingInt(hard_state.commit_index) <= last);
     assert(previous_term.order(hard_state.term) != .gt);
 }
 

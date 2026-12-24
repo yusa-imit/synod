@@ -141,9 +141,9 @@ test "options: sweep turns the workload on within its limits" {
 }
 
 test "plant: ack_uncommitted is variant 5 and the older four keep their numbers" {
-    try testing.expectEqual(@as(u8, 5), @intFromEnum(Plant.ack_uncommitted));
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(Plant.none));
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(Plant.lose_synced_hard_state));
+    try testing.expectEqual(@as(u8, 5), @backingInt(Plant.ack_uncommitted));
+    try testing.expectEqual(@as(u8, 1), @backingInt(Plant.none));
+    try testing.expectEqual(@as(u8, 4), @backingInt(Plant.lose_synced_hard_state));
 }
 
 test "workload: a quiet run without clients records nothing and leaves proposals alone" {

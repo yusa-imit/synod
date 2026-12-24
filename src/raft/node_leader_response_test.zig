@@ -103,10 +103,10 @@ fn elect(rig: *Rig) !Effects {
         try testing.expect(guard < 40);
         _ = try tick(rig);
     }
-    const would_be = @intFromEnum(rig.node.status().term) + 1;
+    const would_be = @backingInt(rig.node.status().term) + 1;
     _ = try recv(rig, fixtures.pre_vote_response(2, 1, would_be, true));
     try testing.expectEqual(Role.candidate, rig.node.status().role);
-    const at = @intFromEnum(rig.node.status().term);
+    const at = @backingInt(rig.node.status().term);
     const effects = try recv(rig, fixtures.vote_response(2, 1, at, true));
     try testing.expectEqual(Role.leader, rig.node.status().role);
     return effects;
@@ -214,7 +214,7 @@ fn snap(rig: *Rig) Snap {
     result.status = rig.node.status();
     result.count = rig.node.entries().len;
     result.live = live.len;
-    result.slots = .{Progress.init(.zero, 1)} ** 3;
+    result.slots = @splat(Progress.init(.zero, 1));
     for (live, 0..) |slot, i| result.slots[i] = slot;
     @memset(&result.records, Round.empty);
     const records = rig.node.rounds.records;
@@ -761,7 +761,7 @@ const Model = struct {
         for (try appends(effects, &buffer)) |request| {
             if (request.header.to != node_id(2)) continue;
             try testing.expect(model.len < window);
-            const prev = @intFromEnum(request.prev_log_index);
+            const prev = @backingInt(request.prev_log_index);
             const last = prev + request.entries.len;
             model.live[model.len] = .{ .id = request.round, .prev = prev, .last = last };
             model.len += 1;

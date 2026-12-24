@@ -85,7 +85,7 @@ test "prng: uint_less_than stays below the bound for small, odd and huge bounds"
 
 test "prng: uint_less_than reaches both ends of a small range" {
     var prng = Prng.init(1);
-    var seen = [_]bool{false} ** 4;
+    var seen: [4]bool = @splat(false);
     for (0..200) |_| seen[@intCast(prng.uint_less_than(4))] = true;
     try testing.expectEqualSlices(bool, &.{ true, true, true, true }, &seen);
 }

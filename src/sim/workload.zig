@@ -73,11 +73,11 @@ pub const DecodeError = error{
 };
 
 pub fn encode(command: *const Command, out: *[command_bytes]u8) void {
-    assert(@intFromEnum(command.kind) != 0);
+    assert(@backingInt(command.kind) != 0);
     out[0] = 'k';
     out[1] = 'v';
     out[2] = command_version;
-    out[3] = @intFromEnum(command.kind);
+    out[3] = @backingInt(command.kind);
     std.mem.writeInt(u16, out[4..6], command.client_index, .little);
     std.mem.writeInt(u16, out[6..8], command.key, .little);
     std.mem.writeInt(u64, out[8..16], command.value, .little);

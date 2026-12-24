@@ -129,7 +129,7 @@ pub fn command_event(
         error.EndOfStream,
         error.StateMachineSnapshotInvalid,
         => {
-            const logged: Index = @enumFromInt(@intFromEnum(last_index) + 1);
+            const logged: Index = @fromBackingInt(@intCast(@backingInt(last_index) + 1));
             invoke(workload, &command, slot, logged, event_index);
             return .{ .failed = .{ .slot = slot, .err = err } };
         },

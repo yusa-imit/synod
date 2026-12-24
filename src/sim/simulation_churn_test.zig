@@ -222,7 +222,7 @@ fn stale_leader(seed: u64, stale_proposal: bool) !Stats {
     fx.isolate(&simulation, 3, old);
     if (stale_proposal) {
         try simulation.propose(io, old, "stale"); // Still believes it leads: index 3, term t.
-        try testing.expectEqual(@as(u64, 3), @intFromEnum(simulation.status(old).?.last_index));
+        try testing.expectEqual(@as(u64, 3), @backingInt(simulation.status(old).?.last_index));
     }
     try simulation.run_until(io, 7_000);
     var storage: [7]u8 = undefined;
@@ -289,11 +289,11 @@ test "churn: with a stable leader every accepted proposal is in its log, bounded
     try testing.expect(stats.proposed > 5);
     const leader = fx.leader_among(&simulation, &three).?;
     const status = simulation.status(leader).?;
-    try testing.expectEqual(1 + stats.proposed, @intFromEnum(status.last_index)); // + the no-op.
+    try testing.expectEqual(1 + stats.proposed, @backingInt(status.last_index)); // + the no-op.
     try testing.expect(stats.committed_max <= 1 + stats.proposed);
     try testing.expect(stats.committed_max + 4 >= 1 + stats.proposed); // Only a tail in flight.
     for (simulation.nodes[leader].driver.node.entries()) |entry| {
-        const want: usize = if (@intFromEnum(entry.index) == 1) 0 else 3;
+        const want: usize = if (@backingInt(entry.index) == 1) 0 else 3;
         try testing.expectEqual(want, entry.data.len);
     }
     try testing.expectEqual(@as(u64, 0), stats.truncates);
@@ -311,7 +311,7 @@ test "churn: a full log swallows proposals, latches nothing and counts only acce
     const capacity: u64 = options.raft.log_entries_max;
     try testing.expectEqual(capacity - 1, stats.proposed); // The no-op takes the first slot.
     const leader = fx.leader_among(&simulation, &three).?;
-    try testing.expectEqual(capacity, @intFromEnum(simulation.status(leader).?.last_index));
+    try testing.expectEqual(capacity, @backingInt(simulation.status(leader).?.last_index));
     try testing.expect(stats.committed_max == capacity); // Full is still replicated.
 }
 

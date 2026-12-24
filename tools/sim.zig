@@ -74,9 +74,9 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
     var seen: [flags_count]bool = @splat(false);
     for (args) |arg| {
         const flag = flag_of(arg) orelse return error.FlagUnknown;
-        if (seen[@intFromEnum(flag)]) return error.ValueInvalid;
-        seen[@intFromEnum(flag)] = true;
-        const value = arg[flag_prefixes[@intFromEnum(flag)].len..];
+        if (seen[@backingInt(flag)]) return error.ValueInvalid;
+        seen[@backingInt(flag)] = true;
+        const value = arg[flag_prefixes[@backingInt(flag)].len..];
         switch (flag) {
             .seeds => config.seeds_count = try parse_u64(value),
             .seed => {
@@ -88,7 +88,7 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
                 return error.PlantUnknown,
         }
     }
-    if (seen[@intFromEnum(Flag.seeds)] and seen[@intFromEnum(Flag.seed)]) {
+    if (seen[@backingInt(Flag.seeds)] and seen[@backingInt(Flag.seed)]) {
         return error.ValueInvalid;
     }
     if (config.seeds_count == 0) return error.SeedsCountZero;
@@ -103,14 +103,14 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
 /// The flags; `parse_args` marks each seen by its ordinal.
 const Flag = enum(u8) { seeds, seed, seed_start, plant };
 
-const flags_count = @typeInfo(Flag).@"enum".fields.len;
+const flags_count = @typeInfo(Flag).@"enum".field_names.len;
 
 /// Prefix of each flag, indexed by `Flag`; the value follows it.
 const flag_prefixes = [flags_count][]const u8{ "--seeds=", "--seed=", "--seed-start=", "--plant=" };
 
 fn flag_of(arg: []const u8) ?Flag {
     for (flag_prefixes, 0..) |prefix, index| {
-        if (std.mem.startsWith(u8, arg, prefix)) return @enumFromInt(index);
+        if (std.mem.startsWith(u8, arg, prefix)) return @fromBackingInt(@intCast(index));
     }
     return null;
 }

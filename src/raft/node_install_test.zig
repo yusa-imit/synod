@@ -544,7 +544,7 @@ test "install follower: oversize data is MessageTooLarge and the boundary size i
     try holding(&rig);
     defer rig.deinit(testing.allocator);
     const before = rig.node.status();
-    const data = [_]u8{7} ** 129; // snapshot_bytes_max = 128.
+    const data: [129]u8 = @splat(7); // snapshot_bytes_max = 128.
 
     const message = install(2, 1, 9, 1, &data);
     try testing.expectError(error.MessageTooLarge, rig.receive(&message));
@@ -658,8 +658,8 @@ const Cluster = struct {
     }
 
     fn slot(c: *Cluster, header: types.Header) !?*Packet {
-        const from = @intFromEnum(header.from) - 1;
-        const to = @intFromEnum(header.to) - 1;
+        const from = @backingInt(header.from) - 1;
+        const to = @backingInt(header.to) - 1;
         if (c.cut[from] or c.cut[to]) return null;
         try testing.expect(c.tail - c.head < queue_len - 4);
         defer c.tail += 1;
@@ -686,7 +686,7 @@ const Cluster = struct {
 
     fn enqueue_snapshot(c: *Cluster, send: node_module.SnapshotSend) !void {
         const packet = (try c.slot(send.header)) orelse return;
-        std.mem.writeInt(u64, &packet.snap, @intFromEnum(send.snapshot.index), .little);
+        std.mem.writeInt(u64, &packet.snap, @backingInt(send.snapshot.index), .little);
         packet.message = .{ .install_snapshot = .{
             .header = send.header,
             .snapshot = .{
@@ -708,15 +708,15 @@ const Cluster = struct {
             .save_snapshot => |record| {
                 try testing.expectEqual(@as(usize, 8), record.snapshot.data.len);
                 c.saved_index[n] = std.mem.readInt(u64, record.snapshot.data[0..8], .little);
-                try testing.expectEqual(@intFromEnum(record.snapshot.index), c.saved_index[n]);
+                try testing.expectEqual(@backingInt(record.snapshot.index), c.saved_index[n]);
             },
             .restore => |index| {
-                try testing.expectEqual(@intFromEnum(index), c.saved_index[n]);
-                c.applied[n] = @intFromEnum(index);
+                try testing.expectEqual(@backingInt(index), c.saved_index[n]);
+                c.applied[n] = @backingInt(index);
                 c.restores[n] += 1;
             },
             .apply => |batch| for (batch) |item| {
-                try testing.expectEqual(c.applied[n] + 1, @intFromEnum(item.index));
+                try testing.expectEqual(c.applied[n] + 1, @backingInt(item.index));
                 c.applied[n] += 1;
             },
             .snapshot_due => |request| due = request.snapshot.index,
@@ -737,7 +737,7 @@ const Cluster = struct {
             try testing.expect(guard < 600);
             const packet = &c.queue[c.head % queue_len];
             c.head += 1;
-            const to = @intFromEnum(packet.message.header().to) - 1;
+            const to = @backingInt(packet.message.header().to) - 1;
             if (packet.message == .install_snapshot) c.installs[to] += 1;
             const effects = try c.rigs[to].receive(&packet.message);
             try c.settle(to, effects);
@@ -771,7 +771,7 @@ test "install cluster: a node cut off across compactions catches up by snapshot,
     for (0..14) |number| try c.propose(@intCast(number));
     const leader = &c.rigs[0].node;
     try testing.expect(c.compactions[0] >= 2); // Several compactions while node 3 was away.
-    try testing.expect(@intFromEnum(leader.log.base.index) >= 8);
+    try testing.expect(@backingInt(leader.log.base.index) >= 8);
     try testing.expectEqual(@as(u64, 0), c.applied[2]);
     // Node 3 holds only the leader's empty entry of its term, sent before the cut.
     try testing.expectEqual(idx(1), c.rigs[2].node.status().last_index);
@@ -784,7 +784,7 @@ test "install cluster: a node cut off across compactions catches up by snapshot,
     }
     try testing.expectEqual(@as(u32, 1), c.restores[2]); // Entries alone could not reach it.
     try testing.expect(c.installs[2] >= 1);
-    try testing.expect(@intFromEnum(c.rigs[2].node.log.base.index) > 0);
+    try testing.expect(@backingInt(c.rigs[2].node.log.base.index) > 0);
     try testing.expectEqual(leader.status().commit_index, c.rigs[2].node.status().commit_index);
 
     const installs = c.installs[2];
@@ -818,7 +818,7 @@ test "install cluster: an ack after the leader compacted past it triggers a seco
     c.cut[2] = true;
     for (0..8) |number| try c.propose(@intCast(number));
     const leader = &c.rigs[0].node;
-    try testing.expect(@intFromEnum(leader.log.base.index) >= 2);
+    try testing.expect(@backingInt(leader.log.base.index) >= 2);
 
     // Let node 3 back in until the leader sends it a snapshot; keep that packet undelivered.
     c.cut[2] = false;
@@ -833,16 +833,16 @@ test "install cluster: an ack after the leader compacted past it triggers a seco
     try testing.expectEqual(@as(u32, 1), c.installs[2]);
 
     for (8..16) |number| try c.propose(@intCast(number));
-    try testing.expect(@intFromEnum(leader.log.base.index) >= @intFromEnum(sent));
+    try testing.expect(@backingInt(leader.log.base.index) >= @backingInt(sent));
     const before = fixtures.leader_progress(leader)[1];
     try testing.expectEqual(progress_module.State.snapshot, before.state);
 
-    const ack = snapshot_ack(3, @intFromEnum(leader.status().term), @intFromEnum(sent) - 1);
+    const ack = snapshot_ack(3, @backingInt(leader.status().term), @backingInt(sent) - 1);
     const effects = try recv(&c.rigs[0], ack);
     const p = fixtures.leader_progress(leader)[1];
-    try testing.expectEqual(idx(@intFromEnum(sent) - 1), p.match);
+    try testing.expectEqual(idx(@backingInt(sent) - 1), p.match);
     try testing.expectEqual(@as(u32, 1), snapshots_to(effects, 3));
     try testing.expectEqual(@as(u32, 0), appends_to(effects, 3));
     try testing.expectEqual(progress_module.State.snapshot, p.state);
-    try testing.expect(@intFromEnum(p.next) > @intFromEnum(p.match) + 1);
+    try testing.expect(@backingInt(p.next) > @backingInt(p.match) + 1);
 }

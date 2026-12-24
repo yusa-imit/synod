@@ -109,9 +109,9 @@ pub const Log = struct {
     pub fn truncate(self: *Log, from: Index) void {
         assert(from != .zero);
         assert(from.order(self.base.index) == .gt);
-        assert(@intFromEnum(from) <= @intFromEnum(self.last_index()) + 1);
+        assert(@backingInt(from) <= @backingInt(self.last_index()) + 1);
 
-        self.count = @intCast(@intFromEnum(from) - @intFromEnum(self.base.index) - 1);
+        self.count = @intCast(@backingInt(from) - @backingInt(self.base.index) - 1);
 
         assert(self.count <= self.entries.len);
         assert(self.last_index().order(from) == .lt);
@@ -141,7 +141,7 @@ pub const Log = struct {
         assert(through.order(self.base.index) != .lt);
         assert(through.order(self.last_index()) != .gt);
 
-        const dropped: u32 = @intCast(@intFromEnum(through) - @intFromEnum(self.base.index));
+        const dropped: u32 = @intCast(@backingInt(through) - @backingInt(self.base.index));
         if (dropped == 0) return;
 
         const kept: u32 = self.count - dropped;
@@ -186,7 +186,7 @@ pub const Log = struct {
         assert(index.order(self.base.index) == .gt);
         assert(index.order(self.last_index()) != .gt);
 
-        const slot: usize = @intCast(@intFromEnum(index) - @intFromEnum(self.base.index) - 1);
+        const slot: usize = @intCast(@backingInt(index) - @backingInt(self.base.index) - 1);
         assert(self.entries[slot].index == index);
         return &self.entries[slot];
     }
@@ -200,9 +200,9 @@ pub const Log = struct {
         assert(after.order(through) != .gt);
         assert(through.order(self.last_index()) != .gt);
 
-        const base_raw: u64 = @intFromEnum(self.base.index);
-        const first: usize = @intCast(@intFromEnum(after) - base_raw);
-        const end: usize = @intCast(@intFromEnum(through) - base_raw);
+        const base_raw: u64 = @backingInt(self.base.index);
+        const first: usize = @intCast(@backingInt(after) - base_raw);
+        const end: usize = @intCast(@backingInt(through) - base_raw);
         assert(end <= self.count);
         return self.entries[first..end];
     }
@@ -222,7 +222,7 @@ pub const Log = struct {
         assert(index.order(self.last_index()) != .gt);
 
         if (index == self.base.index) return self.base.term;
-        const slot: usize = @intCast(@intFromEnum(index) - @intFromEnum(self.base.index) - 1);
+        const slot: usize = @intCast(@backingInt(index) - @backingInt(self.base.index) - 1);
         return self.entries[slot].term;
     }
 
@@ -254,11 +254,11 @@ pub const Log = struct {
         const conflict_term = self.term_live(prev_log_index);
         if (conflict_term == prev_log_term) return null;
 
-        const floor_raw: u64 = @intFromEnum(self.base.index) + 1;
+        const floor_raw: u64 = @backingInt(self.base.index) + 1;
         var first_index = prev_log_index;
         for (0..self.entries.len) |_| {
-            if (@intFromEnum(first_index) <= floor_raw) break;
-            const candidate: Index = @enumFromInt(@intFromEnum(first_index) - 1);
+            if (@backingInt(first_index) <= floor_raw) break;
+            const candidate: Index = @fromBackingInt(@intCast(@backingInt(first_index) - 1));
             if (self.term_live(candidate) != conflict_term) break;
             first_index = candidate;
         }
@@ -300,11 +300,11 @@ pub const Log = struct {
         if (self.count == 0) return;
 
         // A corrupt base near `maxInt` must return a typed error, never trap on overflow.
-        const base_raw: u64 = @intFromEnum(self.base.index);
+        const base_raw: u64 = @backingInt(self.base.index);
         const first_expected = std.math.add(u64, base_raw, 1) catch {
             return error.InvariantSnapshotGap;
         };
-        if (@intFromEnum(self.entries[0].index) != first_expected) {
+        if (@backingInt(self.entries[0].index) != first_expected) {
             return error.InvariantSnapshotGap;
         }
 
@@ -313,15 +313,15 @@ pub const Log = struct {
             const expected_index = std.math.add(u64, first_expected, i) catch {
                 return error.InvariantIndexNotContiguous;
             };
-            if (@intFromEnum(entry.index) != expected_index) {
+            if (@backingInt(entry.index) != expected_index) {
                 return error.InvariantIndexNotContiguous;
             }
             if (entry.term.order(term_previous) == .lt) return error.InvariantTermRegressed;
             term_previous = entry.term;
         }
 
-        assert(@intFromEnum(self.entries[0].index) == first_expected);
-        assert(@intFromEnum(self.entries[self.count - 1].index) == base_raw + self.count);
+        assert(@backingInt(self.entries[0].index) == first_expected);
+        assert(@backingInt(self.entries[self.count - 1].index) == base_raw + self.count);
     }
 };
 
@@ -329,8 +329,8 @@ pub const Log = struct {
 /// (mirrors `types.zig`'s `test_entry`).
 fn test_entry(index: u64, term: u64) Entry {
     return .{
-        .index = @enumFromInt(index),
-        .term = @enumFromInt(term),
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(@intCast(term)),
         .kind = .normal,
         .data = "",
     };
@@ -383,9 +383,9 @@ test "log: appending a sequence tracks last_index and term_at at every index alo
         // Not just the tail: every index appended so far must still resolve correctly.
         try testing.expectEqual(expected_index, log.last_index());
         for (terms[0 .. i + 1], 0..) |past_term, j| {
-            const past_index: Index = @enumFromInt(j + 1);
+            const past_index: Index = @fromBackingInt(@intCast(j + 1));
             try testing.expectEqual(
-                @as(Term, @enumFromInt(past_term)),
+                @as(Term, @fromBackingInt(@intCast(past_term))),
                 try log.term_at(past_index),
             );
         }
@@ -403,13 +403,13 @@ test "log: append succeeds exactly up to entries_max and then returns error.LogF
     while (i <= entries_max) : (i += 1) {
         try log.append(test_entry(i, 1));
     }
-    try testing.expectEqual(@as(Index, @enumFromInt(entries_max)), log.last_index());
+    try testing.expectEqual(@as(Index, @fromBackingInt(@intCast(entries_max))), log.last_index());
 
     // The boundary: one more append past capacity is a typed error, not a panic.
     const result = log.append(test_entry(entries_max + 1, 1));
     try testing.expectError(error.LogFull, result);
     // The failed append must not have mutated the log.
-    try testing.expectEqual(@as(Index, @enumFromInt(entries_max)), log.last_index());
+    try testing.expectEqual(@as(Index, @fromBackingInt(@intCast(entries_max))), log.last_index());
     try log.validate();
 }
 
@@ -419,7 +419,7 @@ test "log: append into a single-slot log fills at entries_max = 1" {
     defer log.deinit(testing.allocator);
 
     try log.append(test_entry(1, 5));
-    try testing.expectEqual(@as(Index, @enumFromInt(1)), log.last_index());
+    try testing.expectEqual(@as(Index, @fromBackingInt(1)), log.last_index());
     try testing.expectError(error.LogFull, log.append(test_entry(2, 5)));
     try log.validate();
 }
@@ -432,17 +432,17 @@ test "log: truncate mid-log drops the suffix and keeps the prefix queryable" {
     var i: u64 = 1;
     while (i <= 5) : (i += 1) try log.append(test_entry(i, i));
 
-    const from: Index = @enumFromInt(3);
+    const from: Index = @fromBackingInt(3);
     log.truncate(from);
 
-    try testing.expectEqual(@as(Index, @enumFromInt(2)), log.last_index());
-    try testing.expectEqual(@as(Term, @enumFromInt(1)), try log.term_at(@enumFromInt(1)));
-    try testing.expectEqual(@as(Term, @enumFromInt(2)), try log.term_at(@enumFromInt(2)));
+    try testing.expectEqual(@as(Index, @fromBackingInt(2)), log.last_index());
+    try testing.expectEqual(@as(Term, @fromBackingInt(1)), try log.term_at(@fromBackingInt(1)));
+    try testing.expectEqual(@as(Term, @fromBackingInt(2)), try log.term_at(@fromBackingInt(2)));
 
     // The truncated suffix is gone: re-appending at the freed index must succeed.
     try log.append(test_entry(3, 99));
-    try testing.expectEqual(@as(Index, @enumFromInt(3)), log.last_index());
-    try testing.expectEqual(@as(Term, @enumFromInt(99)), try log.term_at(@enumFromInt(3)));
+    try testing.expectEqual(@as(Index, @fromBackingInt(3)), log.last_index());
+    try testing.expectEqual(@as(Term, @fromBackingInt(99)), try log.term_at(@fromBackingInt(3)));
     try log.validate();
 }
 
@@ -473,7 +473,7 @@ test "log: truncating at exactly last_index() + 1 is a legal no-op" {
     log.truncate(before_last.next());
 
     try testing.expectEqual(before_last, log.last_index());
-    try testing.expectEqual(@as(Term, @enumFromInt(3)), try log.term_at(before_last));
+    try testing.expectEqual(@as(Term, @fromBackingInt(3)), try log.term_at(before_last));
     try log.validate();
 }
 
@@ -511,7 +511,7 @@ test "log: conflict_at reports a shorter log's boundary as zero, including the e
     const expected_zero: Conflict = .{ .index = .zero, .term = .zero };
     try testing.expectEqual(
         expected_zero,
-        empty_log.conflict_at(@enumFromInt(1), @enumFromInt(1)).?,
+        empty_log.conflict_at(@fromBackingInt(1), @fromBackingInt(1)).?,
     );
 
     var log: Log = undefined;
@@ -523,7 +523,7 @@ test "log: conflict_at reports a shorter log's boundary as zero, including the e
     // prev_log_index (5) is past last_index() (2): the follower's log is shorter.
     try testing.expectEqual(
         expected_zero,
-        log.conflict_at(@enumFromInt(5), @enumFromInt(9)).?,
+        log.conflict_at(@fromBackingInt(5), @fromBackingInt(9)).?,
     );
 }
 
@@ -536,10 +536,10 @@ test "log: conflict_at returns null when the term at prev_log_index matches" {
     for (terms, 0..) |term, i| try log.append(test_entry(i + 1, term));
 
     for (terms, 0..) |term, i| {
-        const index: Index = @enumFromInt(i + 1);
+        const index: Index = @fromBackingInt(@intCast(i + 1));
         try testing.expectEqual(
             @as(?Conflict, null),
-            log.conflict_at(index, @enumFromInt(term)),
+            log.conflict_at(index, @fromBackingInt(@intCast(term))),
         );
     }
 }
@@ -556,9 +556,9 @@ test "log: conflict_at finds the first index of a single mismatching entry's ter
 
     // Follower's term at index 3 is 3; leader claims prev_log_term 7 (a mismatch): the
     // follower's own term (3) at that index is reported, with its own (single-entry) run start.
-    const conflict = log.conflict_at(@enumFromInt(3), @enumFromInt(7)).?;
-    try testing.expectEqual(@as(Term, @enumFromInt(3)), conflict.term);
-    try testing.expectEqual(@as(Index, @enumFromInt(3)), conflict.index);
+    const conflict = log.conflict_at(@fromBackingInt(3), @fromBackingInt(7)).?;
+    try testing.expectEqual(@as(Term, @fromBackingInt(3)), conflict.term);
+    try testing.expectEqual(@as(Index, @fromBackingInt(3)), conflict.index);
 }
 
 test "log: conflict_at finds the first index of a run of consecutive entries sharing a term" {
@@ -571,9 +571,9 @@ test "log: conflict_at finds the first index of a run of consecutive entries sha
     for (terms, 0..) |term, i| try log.append(test_entry(i + 1, term));
 
     // prev_log_index=5 is inside the term-2 run; the leader's claimed term (9) mismatches.
-    const conflict = log.conflict_at(@enumFromInt(5), @enumFromInt(9)).?;
-    try testing.expectEqual(@as(Term, @enumFromInt(2)), conflict.term);
-    try testing.expectEqual(@as(Index, @enumFromInt(3)), conflict.index); // First of the run.
+    const conflict = log.conflict_at(@fromBackingInt(5), @fromBackingInt(9)).?;
+    try testing.expectEqual(@as(Term, @fromBackingInt(2)), conflict.term);
+    try testing.expectEqual(@as(Index, @fromBackingInt(3)), conflict.index); // First of the run.
 }
 
 test "log: conflict_at does not scan below index 1 when the conflicting run starts at 1" {
@@ -585,10 +585,10 @@ test "log: conflict_at does not scan below index 1 when the conflicting run star
     const terms = [_]u64{ 4, 4, 4 };
     for (terms, 0..) |term, i| try log.append(test_entry(i + 1, term));
 
-    const conflict = log.conflict_at(@enumFromInt(3), @enumFromInt(9)).?;
-    try testing.expectEqual(@as(Term, @enumFromInt(4)), conflict.term);
+    const conflict = log.conflict_at(@fromBackingInt(3), @fromBackingInt(9)).?;
+    try testing.expectEqual(@as(Term, @fromBackingInt(4)), conflict.term);
     // Must land exactly on index 1, not underflow past it.
-    try testing.expectEqual(@as(Index, @enumFromInt(1)), conflict.index);
+    try testing.expectEqual(@as(Index, @fromBackingInt(1)), conflict.index);
 }
 
 /// Trivial, obviously-correct linear-scan reference for `conflict_at`, independent of whatever
@@ -604,10 +604,10 @@ fn reference_conflict_at(log: *const Log, prev_log_index: Index, prev_log_term: 
     if (actual_term == prev_log_term) return null;
 
     // The run is bounded by the live entries: never scan to or below the base index.
-    const floor: u64 = @intFromEnum(log.base.index) + 1;
+    const floor: u64 = @backingInt(log.base.index) + 1;
     var first_index = prev_log_index;
-    while (@intFromEnum(first_index) > floor) {
-        const candidate: Index = @enumFromInt(@intFromEnum(first_index) - 1);
+    while (@backingInt(first_index) > floor) {
+        const candidate: Index = @fromBackingInt(@intCast(@backingInt(first_index) - 1));
         // Proof: candidate >= floor > base.index, so it is never compacted.
         const term = log.term_at(candidate) catch unreachable; // proof: see above.
         if (term != actual_term) break;
@@ -637,7 +637,8 @@ test "log: conflict_at seeded model matches a trivial backward linear-scan refer
     try log.validate();
 
     for (0..queries_max) |_| {
-        const prev_log_index: Index = @enumFromInt(random.intRangeAtMost(u64, 0, entries_max + 2));
+        const prev_log_index: Index =
+            @fromBackingInt(random.intRangeAtMost(u64, 0, entries_max + 2));
         var prev_log_term: Term = undefined;
         if (prev_log_index == .zero) {
             prev_log_term = .zero;
@@ -646,7 +647,7 @@ test "log: conflict_at seeded model matches a trivial backward linear-scan refer
             prev_log_term = try log.term_at(prev_log_index);
         } else {
             // Force (or at least likely force) the "mismatch" path with a deliberately wrong term.
-            prev_log_term = @enumFromInt(random.intRangeAtMost(u64, 1, term + 5));
+            prev_log_term = @fromBackingInt(@intCast(random.intRangeAtMost(u64, 1, term + 5)));
         }
 
         const expected = reference_conflict_at(&log, prev_log_index, prev_log_term);
@@ -685,7 +686,7 @@ test "log: a log built entirely through append/truncate always validates success
     while (i <= 5) : (i += 1) try log.append(test_entry(i, i));
     try log.validate();
 
-    log.truncate(@enumFromInt(3));
+    log.truncate(@fromBackingInt(3));
     try log.validate();
 
     try log.append(test_entry(3, 9));
@@ -705,7 +706,7 @@ test "log: validate rejects a hand-corrupted non-contiguous index" {
     // Test-only escape hatch: simulate bit-rot/corruption by writing directly into the backing
     // array, bypassing `append`'s precondition asserts entirely (this is exactly the kind of
     // corruption `validate()` exists to catch, since the normal API can never produce it).
-    log.entries[2].index = @enumFromInt(99); // Was index 3; now breaks contiguity.
+    log.entries[2].index = @fromBackingInt(99); // Was index 3; now breaks contiguity.
 
     try testing.expectError(error.InvariantIndexNotContiguous, log.validate());
 }
@@ -720,7 +721,7 @@ test "log: validate rejects a hand-corrupted term regression" {
     try log.validate();
 
     // Corrupt entry 3 (index 3, was term 3) to a term below its predecessor's (entry 2, term 2).
-    log.entries[2].term = @enumFromInt(1);
+    log.entries[2].term = @fromBackingInt(1);
 
     try testing.expectError(error.InvariantTermRegressed, log.validate());
 }
@@ -736,7 +737,7 @@ test "log: validate rejects a hand-corrupted snapshot-boundary gap" {
 
     // Corrupt the first live entry's index: there is no compaction/snapshot-offset support yet
     // (item 1B-ii's scope), so index 1 must always be the first live entry.
-    log.entries[0].index = @enumFromInt(2);
+    log.entries[0].index = @fromBackingInt(2);
 
     try testing.expectError(error.InvariantSnapshotGap, log.validate());
 }
@@ -762,7 +763,7 @@ const ReferenceModel = struct {
 
     fn term_at(self: *const ReferenceModel, index: Index) Term {
         if (index == .zero) return .zero;
-        return self.entries.items[@intFromEnum(index) - 1].term;
+        return self.entries.items[@backingInt(index) - 1].term;
     }
 };
 
@@ -771,8 +772,8 @@ const ReferenceModel = struct {
 fn check_invariants(log: *const Log, model: *const ReferenceModel) !void {
     try testing.expectEqual(model.last_index(), log.last_index());
     var i: u64 = 0;
-    while (i <= @intFromEnum(model.last_index())) : (i += 1) {
-        const index: Index = @enumFromInt(i);
+    while (i <= @backingInt(model.last_index())) : (i += 1) {
+        const index: Index = @fromBackingInt(@intCast(i));
         try testing.expectEqual(model.term_at(index), try log.term_at(index));
     }
     // ADR-003: `validate()` runs alongside `check_invariants` after every step, since a log
@@ -799,7 +800,7 @@ test "log: seeded model-based append/truncate matches a trivial reference" {
     for (0..ops_max) |_| {
         const do_append = random.boolean();
         if (do_append) {
-            const entry = test_entry(@intFromEnum(model.last_index()) + 1, next_term);
+            const entry = test_entry(@backingInt(model.last_index()) + 1, next_term);
             next_term += 1;
             const result = log.append(entry);
             if (model.entries.items.len == entries_max) {
@@ -809,9 +810,9 @@ test "log: seeded model-based append/truncate matches a trivial reference" {
                 try model.entries.append(testing.allocator, entry);
             }
         } else {
-            const last_raw = @intFromEnum(model.last_index());
+            const last_raw = @backingInt(model.last_index());
             const from_raw = random.intRangeAtMost(u64, 1, last_raw + 1);
-            const from: Index = @enumFromInt(from_raw);
+            const from: Index = @fromBackingInt(@intCast(from_raw));
             log.truncate(from);
             model.entries.shrinkRetainingCapacity(from_raw - 1);
         }
@@ -823,17 +824,17 @@ test "log: seeded model-based append/truncate matches a trivial reference" {
 
 /// Test-only helper: builds a `Base` from raw integers.
 fn test_base(index: u64, term: u64) Base {
-    return .{ .index = @enumFromInt(index), .term = @enumFromInt(term) };
+    return .{ .index = @fromBackingInt(@intCast(index)), .term = @fromBackingInt(@intCast(term)) };
 }
 
 /// Test-only helper: `Index` from a raw integer.
 fn index_of(raw: u64) Index {
-    return @enumFromInt(raw);
+    return @fromBackingInt(@intCast(raw));
 }
 
 /// Test-only helper: `Term` from a raw integer.
 fn term_of(raw: u64) Term {
-    return @enumFromInt(raw);
+    return @fromBackingInt(@intCast(raw));
 }
 
 /// Test-only helper: appends entries `first..=last`, all with `term`.
@@ -1216,7 +1217,7 @@ fn conflict_compacted_run(seed: u64) !void {
     log.compact(index_of(random.intRangeAtMost(u64, 0, entries_max)));
     try log.validate();
 
-    const base_raw = @intFromEnum(log.base.index);
+    const base_raw = @backingInt(log.base.index);
     for (0..queries_max) |_| {
         const prev_raw = random.intRangeAtMost(u64, base_raw, entries_max + 2);
         const prev_log_index = index_of(prev_raw);
@@ -1355,7 +1356,7 @@ test "log: 200 appends through a 64-entry log stay bounded when compacting every
         }
 
         // Indices stay contiguous from base + 1 and every term matches the schedule.
-        const base_raw = @intFromEnum(log.base.index);
+        const base_raw = @backingInt(log.base.index);
         try testing.expectEqual(i - base_raw, @as(u64, log.count));
         var j = base_raw + 1;
         while (j <= i) : (j += 1) {
@@ -1403,7 +1404,7 @@ const BaseModel = struct {
     const terms_max = 8;
 
     fn init() BaseModel {
-        return .{ .base_index = 0, .base_term = 0, .terms = [_]u64{0} ** terms_max, .len = 0 };
+        return .{ .base_index = 0, .base_term = 0, .terms = @splat(0), .len = 0 };
     }
 
     fn last_index(self: *const BaseModel) u64 {
@@ -1449,10 +1450,10 @@ const BaseModel = struct {
 
 /// Checks `log` agrees with `model` on base, tail, every index from zero to last, and validate.
 fn check_base_model(log: *const Log, model: *const BaseModel) !void {
-    try testing.expectEqual(model.base_index, @intFromEnum(log.base.index));
-    try testing.expectEqual(model.base_term, @intFromEnum(log.base.term));
-    try testing.expectEqual(model.last_index(), @intFromEnum(log.last_index()));
-    try testing.expectEqual(model.last_term(), @intFromEnum(log.last_term()));
+    try testing.expectEqual(model.base_index, @backingInt(log.base.index));
+    try testing.expectEqual(model.base_term, @backingInt(log.base.term));
+    try testing.expectEqual(model.last_index(), @backingInt(log.last_index()));
+    try testing.expectEqual(model.last_term(), @backingInt(log.last_term()));
     try testing.expectEqual(model.len, @as(usize, log.count));
 
     var i: u64 = 0;
@@ -1504,7 +1505,7 @@ fn step_base_model(log: *Log, model: *BaseModel, random: std.Random) !void {
                 );
             }
             log.reset(base);
-            model.reset(@intFromEnum(base.index), @intFromEnum(base.term));
+            model.reset(@backingInt(base.index), @backingInt(base.term));
         },
         else => unreachable,
     }

@@ -98,8 +98,8 @@ fn finish_campaign(rig: *Rig, election_effects: Effects) !Effects {
     var would_be: u64 = 0;
     for (election_effects.items) |effect| switch (effect) {
         .send => |message| if (message == .pre_vote) {
-            targets[count] = @intFromEnum(message.header().to);
-            would_be = @intFromEnum(message.header().term);
+            targets[count] = @backingInt(message.header().to);
+            would_be = @backingInt(message.header().term);
             count += 1;
         },
         else => {},
@@ -125,7 +125,7 @@ fn expect_election(effects: Effects, new_term: u64, last: Position, targets: []c
     try testing.expect(effects.items[0] == .save_hard_state);
     const first = effects.items[0].save_hard_state;
     try testing.expectEqual(fixtures.hard_state_of(new_term, 1, 0), first);
-    var seen = [_]u32{0} ** 8;
+    var seen: [8]u32 = @splat(0);
     for (effects.items[1..]) |effect| {
         const request = switch (effect) {
             .send => |message| switch (message) {
@@ -139,7 +139,7 @@ fn expect_election(effects: Effects, new_term: u64, last: Position, targets: []c
         try testing.expectEqual(config.protocol_version, request.header.protocol_version);
         try testing.expectEqual(idx(last.index), request.last_log_index);
         try testing.expectEqual(term(last.term), request.last_log_term);
-        seen[@intFromEnum(request.header.to)] += 1;
+        seen[@backingInt(request.header.to)] += 1;
     }
     for (targets) |target| try testing.expectEqual(@as(u32, 1), seen[target]);
 }
@@ -870,9 +870,9 @@ const Model = struct {
     saved_vote: u64 = 0,
     elapsed: u32 = 0,
     /// Per peer, the response already received this term: 0 none, 1 rejected, 2 granted.
-    resp: [6]u8 = [_]u8{0} ** 6,
+    resp: [6]u8 = @splat(0),
     /// Per peer, whether a granted pre-vote response was counted in this round.
-    pre_resp: [6]bool = [_]bool{false} ** 6,
+    pre_resp: [6]bool = @splat(false),
 
     fn adopt(model: *Model, new_term: u64, want: *Expect) void {
         model.term = new_term;
@@ -881,8 +881,8 @@ const Model = struct {
         model.role = .follower;
         model.leader = 0;
         model.elapsed = 0;
-        model.resp = [_]u8{0} ** 6;
-        model.pre_resp = [_]bool{false} ** 6;
+        model.resp = @splat(0);
+        model.pre_resp = @splat(false);
     }
 
     fn campaign(model: *Model, want: *Expect) void {
@@ -890,8 +890,8 @@ const Model = struct {
         model.vote = 1;
         model.role = .candidate;
         model.elapsed = 0;
-        model.resp = [_]u8{0} ** 6;
-        model.pre_resp = [_]bool{false} ** 6;
+        model.resp = @splat(0);
+        model.pre_resp = @splat(false);
         want.vote_requests = 4;
     }
 
@@ -910,7 +910,7 @@ const Model = struct {
         } else if (model.role != .leader and model.elapsed >= config.election_ticks) {
             model.role = .pre_candidate; // term and vote untouched, a fresh tally
             model.elapsed = 0;
-            model.pre_resp = [_]bool{false} ** 6;
+            model.pre_resp = @splat(false);
             want.pre_votes = 4;
         }
         model.persisted(&want);
