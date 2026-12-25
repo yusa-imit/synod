@@ -496,7 +496,7 @@ pub const Node = struct {
         );
         // A node already at the largest term cannot go higher: it waits (a leader or a
         // vote can only come from a peer), rather than wrapping the term.
-        const term_exhausted = @intFromEnum(node.term) == std.math.maxInt(u64);
+        const term_exhausted = @backingInt(node.term) == std.math.maxInt(u64);
         // A learner or a node outside the configuration waits; it never campaigns.
         if (!voter or term_exhausted) return;
         // A candidate whose timer expires campaigns again; a lone voter needs no pre-vote.
@@ -726,7 +726,7 @@ pub const Node = struct {
         assert(node.effects_len < node.effects.len);
         if (node.effects_len > 0) {
             const previous = node.effects[node.effects_len - 1].phase();
-            assert(@intFromEnum(previous) <= @intFromEnum(effect.phase()));
+            assert(@backingInt(previous) <= @backingInt(effect.phase()));
         }
         node.effects[node.effects_len] = effect;
         node.effects_len += 1;

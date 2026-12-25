@@ -83,7 +83,7 @@ fn add_run_step(b: *std.Build, exe: *std.Build.Step.Compile) void {
     const run_cmd = b.addRunArtifact(exe);
     run_step.dependOn(&run_cmd.step);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args);
+    run_cmd.addPassthruArgs();
 }
 
 fn add_test_step(b: *std.Build, mod: *std.Build.Module, exe: *std.Build.Step.Compile) TestSteps {
@@ -134,7 +134,7 @@ fn add_bench_step(
         }),
     });
     const run_bench = b.addRunArtifact(bench);
-    if (b.args) |args| run_bench.addArgs(args);
+    run_bench.addPassthruArgs();
     const bench_step = b.step("bench", "Run benchmarks");
     bench_step.dependOn(&run_bench.step);
 

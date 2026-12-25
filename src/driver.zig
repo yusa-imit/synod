@@ -57,7 +57,7 @@ pub fn phase_ready(unsynced: bool, phase: Effect.Phase) bool {
 
 /// True when `next` may follow `previous` in one `Effects` view (phases never decrease).
 pub fn phase_ordered(previous: Effect.Phase, next: Effect.Phase) bool {
-    return @intFromEnum(next) >= @intFromEnum(previous);
+    return @backingInt(next) >= @backingInt(previous);
 }
 
 pub const Driver = struct {
@@ -115,16 +115,16 @@ pub const Driver = struct {
             base = .{ .index = found.snapshot.index, .term = found.snapshot.term };
             restore_configuration = found.configuration;
         }
-        const last_index = @intFromEnum(deps.store.last_index());
+        const last_index = @backingInt(deps.store.last_index());
         // Store data, not a caller contract: refuse before sizing the scratch slice from it.
-        if (last_index < @intFromEnum(base.index)) return error.StoreCorrupt;
-        const tail_len = last_index - @intFromEnum(base.index);
+        if (last_index < @backingInt(base.index)) return error.StoreCorrupt;
+        const tail_len = last_index - @backingInt(base.index);
         if (tail_len > config.log_entries_max) return error.RestoreLogFull;
         const scratch = try gpa.alloc(types.Entry, @intCast(tail_len));
         defer gpa.free(scratch);
 
-        for (scratch, @intFromEnum(base.index) + 1..) |*slot, index| {
-            slot.* = try deps.store.get(@enumFromInt(index));
+        for (scratch, @backingInt(base.index) + 1..) |*slot, index| {
+            slot.* = try deps.store.get(@fromBackingInt(@intCast(index)));
         }
         const restore: raft.Restore = .{
             .hard_state = try deps.store.load_hard_state(),

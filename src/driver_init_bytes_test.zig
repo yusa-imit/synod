@@ -192,7 +192,7 @@ test "init_bytes_max: Driver.init over a full log fits a buffer of exactly that 
         var driver: Driver = undefined;
         try driver_boot(&driver, fba.allocator(), config, &store, &seams);
         try testing.expectEqual(config.log_entries_max, @as(u32, @intCast(
-            @intFromEnum(driver.node.status().last_index),
+            @backingInt(driver.node.status().last_index),
         )));
         try testing.expect(fba.end_index <= bound);
         driver.deinit(testing.io, fba.allocator());

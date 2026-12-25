@@ -38,7 +38,7 @@ const options: Checker.Options = .{
 };
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn expect_clean(checker: *const Checker) !void {

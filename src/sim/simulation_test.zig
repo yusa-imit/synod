@@ -52,13 +52,13 @@ fn expect_partition_scenario(seed: u64) !void {
 
     for (fx.majority) |slot| {
         const status = simulation.status(slot).?;
-        try testing.expectEqual(index, @intFromEnum(status.commit_index));
-        try testing.expectEqual(index, @intFromEnum(status.applied_index));
+        try testing.expectEqual(index, @backingInt(status.commit_index));
+        try testing.expectEqual(index, @backingInt(status.applied_index));
     }
     for (fx.minority) |slot| {
         const status = simulation.status(slot).?;
-        try testing.expectEqual(@as(u64, 0), @intFromEnum(status.commit_index));
-        try testing.expectEqual(@as(u64, 0), @intFromEnum(status.last_index));
+        try testing.expectEqual(@as(u64, 0), @backingInt(status.commit_index));
+        try testing.expectEqual(@as(u64, 0), @backingInt(status.last_index));
         try testing.expect(status.role != .leader);
     }
     try testing.expectEqual(@as(u32, 1), fx.leaders_among(&simulation, &fx.majority));
@@ -83,14 +83,14 @@ test "simulation: a healed partition lets the minority catch up and all five con
     try simulation.run_until(io, 5_000);
     const index = try fx.propose_to_leader(io, &simulation, &fx.majority, "cmd");
     try simulation.run_until(io, 8_000);
-    try testing.expectEqual(@as(u64, 0), @intFromEnum(simulation.status(0).?.commit_index));
+    try testing.expectEqual(@as(u64, 0), @backingInt(simulation.status(0).?.commit_index));
 
     simulation.network.heal();
     try simulation.run_until(io, 14_000);
     for (0..5) |slot| {
         const status = simulation.status(@intCast(slot)).?;
-        try testing.expectEqual(index, @intFromEnum(status.commit_index));
-        try testing.expectEqual(index, @intFromEnum(status.last_index));
+        try testing.expectEqual(index, @backingInt(status.commit_index));
+        try testing.expectEqual(index, @backingInt(status.last_index));
     }
     try testing.expectEqual(@as(u32, 1), fx.leaders_among(&simulation, &fx.nodes5));
     try fx.check_all(&simulation);
@@ -128,10 +128,10 @@ test "simulation: a cut-off leader's proposal is discarded and never commits" {
     try simulation.run_until(io, 6_000);
 
     const stale = simulation.status(old).?;
-    try testing.expectEqual(@as(u64, 2), @intFromEnum(stale.last_index));
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(stale.commit_index)); // Never reaches 2.
+    try testing.expectEqual(@as(u64, 2), @backingInt(stale.last_index));
+    try testing.expectEqual(@as(u64, 1), @backingInt(stale.commit_index)); // Never reaches 2.
     const fresh = fx.leader_among(&simulation, rest).?;
-    try testing.expect(@intFromEnum(simulation.status(fresh).?.term) > @intFromEnum(old_term));
+    try testing.expect(@backingInt(simulation.status(fresh).?.term) > @backingInt(old_term));
 
     simulation.network.heal();
     try simulation.run_until(io, 9_000);
@@ -141,7 +141,7 @@ test "simulation: a cut-off leader's proposal is discarded and never commits" {
     try testing.expect(commit >= 2); // The new leader's own empty entry took index 2.
     for (0..5) |slot| {
         const status = simulation.status(@intCast(slot)).?;
-        try testing.expectEqual(commit, @intFromEnum(status.commit_index));
+        try testing.expectEqual(commit, @backingInt(status.commit_index));
     }
     try fx.check_all(&simulation); // The overwrite of "lost" breaks no safety property.
 }
@@ -446,10 +446,10 @@ test "simulation: propose returns ProposeNotLeader, ProposeTooLarge and ProposeL
 
     try testing.expectError(error.ProposeNotLeader, simulation.propose(io, follower, "x"));
     try testing.expectError(error.ProposeTooLarge, simulation.propose(io, leader, "123456789"));
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(simulation.status(leader).?.last_index));
+    try testing.expectEqual(@as(u64, 1), @backingInt(simulation.status(leader).?.last_index));
     for (0..3) |_| try simulation.propose(io, leader, "fill"); // Indexes 2, 3 and 4.
     try testing.expectError(error.ProposeLogFull, simulation.propose(io, leader, "over"));
-    try testing.expectEqual(@as(u64, 4), @intFromEnum(simulation.status(leader).?.last_index));
+    try testing.expectEqual(@as(u64, 4), @backingInt(simulation.status(leader).?.last_index));
     try testing.expectEqual(events, simulation.stats().events); // A proposal is not an event.
 
     try simulation.run_until(io, 6_000); // Rejections latched nothing.

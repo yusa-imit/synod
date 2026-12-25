@@ -24,15 +24,15 @@ const Snapshot = types.Snapshot;
 const Term = types.Term;
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn term(value: u64) Term {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn node(value: u64) NodeId {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn entry(index: u64, term_value: u64, data: []const u8) Entry {
@@ -296,14 +296,14 @@ fn model_append(model: *Model, store: LogStore, random: std.Random, nonce: u8) !
     }
     try result;
     for (0..count) |offset| {
-        model.terms[model.last + 1 + offset] = @intFromEnum(entries[offset].term);
+        model.terms[model.last + 1 + offset] = @backingInt(entries[offset].term);
         model.bytes[model.last + 1 + offset] = payload[offset];
     }
     model.last += count;
 }
 
 fn model_truncate(model: *Model, store: LogStore, random: std.Random) !void {
-    const low = @max(@intFromEnum(model.hard_state.commit_index), model.base) + 1;
+    const low = @max(@backingInt(model.hard_state.commit_index), model.base) + 1;
     assert(low <= model.last + 1);
     const from = low + random.uintLessThan(u64, model.last + 2 - low);
     try store.truncate(idx(from));
@@ -311,7 +311,7 @@ fn model_truncate(model: *Model, store: LogStore, random: std.Random) !void {
 }
 
 fn model_hard_state(model: *Model, store: LogStore, random: std.Random) !void {
-    const commit_low = @intFromEnum(model.hard_state.commit_index);
+    const commit_low = @backingInt(model.hard_state.commit_index);
     const commit = commit_low + random.uintLessThan(u64, model.last + 1 - commit_low);
     const next: HardState = .{
         .term = term(1 + random.uintLessThan(u64, 4)),
@@ -323,7 +323,7 @@ fn model_hard_state(model: *Model, store: LogStore, random: std.Random) !void {
 }
 
 fn model_snapshot(model: *Model, store: LogStore, random: std.Random, nonce: u8) !void {
-    const commit = @intFromEnum(model.hard_state.commit_index);
+    const commit = @backingInt(model.hard_state.commit_index);
     const compaction = model.last > model.base and random.boolean();
     const index_low = if (compaction) model.base + 1 else @max(model.base + 1, commit);
     const index_high = if (compaction) model.last else model.last + 3;

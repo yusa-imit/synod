@@ -138,14 +138,14 @@ const RecStore = struct {
 
     pub fn load_snapshot(self: *RecStore) LogStore.ReadError!?interfaces.SnapshotRecord {
         var record = (try self.inner.load_snapshot()) orelse return null;
-        const index = @intFromEnum(record.snapshot.index);
+        const index = @backingInt(record.snapshot.index);
         switch (self.load_mode) {
             .real => {},
             .absent => return null,
-            .index_below => record.snapshot.index = @enumFromInt(index - 1),
-            .index_above => record.snapshot.index = @enumFromInt(index + 1),
+            .index_below => record.snapshot.index = @fromBackingInt(@intCast(index - 1)),
+            .index_above => record.snapshot.index = @fromBackingInt(@intCast(index + 1)),
             .term_other => {
-                record.snapshot.term = @enumFromInt(@intFromEnum(record.snapshot.term) + 1);
+                record.snapshot.term = @fromBackingInt(@backingInt(record.snapshot.term) + 1);
             },
         }
         return record;
@@ -195,7 +195,7 @@ const KvSm = struct {
 
     pub fn apply(sm: *KvSm, entry: *const Entry) StateMachine.ApplyError!void {
         if (sm.trace) |trace| trace.push(.apply);
-        const index = @intFromEnum(entry.index);
+        const index = @backingInt(entry.index);
         if (index != sm.applied_index + 1) return error.StateMachineFailed;
         sm.applied_index = index;
         sm.apply_op(entry.data);

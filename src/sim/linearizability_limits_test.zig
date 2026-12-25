@@ -287,7 +287,7 @@ test "linearizability: check allocates nothing after init, whatever the verdict"
     try testing.expectEqual(@as(usize, 0), failing.freed_bytes);
 }
 
-const over_long = [_]Operation{get(0, 0, 0, 1, 2)} ** 65;
+const over_long: [65]Operation = @splat(get(0, 0, 0, 1, 2));
 
 fn init_bytes(history_ops_max: u32, keys_max: u16) !usize {
     var failing = testing.FailingAllocator.init(testing.allocator, .{});

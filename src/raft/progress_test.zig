@@ -91,7 +91,7 @@ test "progress: replicate on_send advances next past the last sent entry" {
 test "progress: a heartbeat in replicate counts in flight but leaves next where it was" {
     var p = try replicating(4);
     const before = p.next;
-    p.on_send(idx(@intFromEnum(before) - 1)); // Empty request: last_sent = next - 1.
+    p.on_send(idx(@backingInt(before) - 1)); // Empty request: last_sent = next - 1.
     try p.check_invariants();
     try testing.expectEqual(before, p.next);
     try testing.expectEqual(@as(u32, 1), p.inflight_count);
@@ -503,8 +503,8 @@ const Follower = struct {
 };
 
 fn expect_same(p: *const Progress, r: *const Reference) !void {
-    try testing.expectEqual(r.acked, @intFromEnum(p.match));
-    try testing.expectEqual(r.to_send, @intFromEnum(p.next));
+    try testing.expectEqual(r.acked, @backingInt(p.match));
+    try testing.expectEqual(r.to_send, @backingInt(p.next));
     try testing.expectEqual(r.pipelined, p.state == .replicate);
     try testing.expectEqual(r.outstanding, @as(u64, p.inflight_count));
     try testing.expectEqual(r.window, @as(u64, p.inflight_max));

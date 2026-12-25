@@ -126,8 +126,8 @@ pub const Effect = union(enum) {
             .leader_changed, .read_ready, .read_failed => .notify,
             .snapshot_due => .snapshot,
         };
-        assert(@intFromEnum(result) >= @intFromEnum(Phase.persist));
-        assert(@intFromEnum(result) <= @intFromEnum(Phase.snapshot));
+        assert(@backingInt(result) >= @backingInt(Phase.persist));
+        assert(@backingInt(result) <= @backingInt(Phase.snapshot));
         return result;
     }
 };

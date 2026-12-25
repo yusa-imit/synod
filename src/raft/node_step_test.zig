@@ -77,12 +77,12 @@ test "node: Effect.phase maps every variant to its ADR-007 phase" {
         .{ .effect = .{ .read_ready = &.{} }, .phase = .notify },
         .{ .effect = .{ .read_failed = &.{} }, .phase = .notify },
     };
-    try testing.expectEqual(@typeInfo(Effect).@"union".fields.len, cases.len);
+    try testing.expectEqual(@typeInfo(Effect).@"union".field_names.len, cases.len);
     for (cases) |case| try testing.expectEqual(case.phase, case.effect.phase());
-    try testing.expectEqual(@as(u8, 1), @intFromEnum(Effect.Phase.persist));
-    try testing.expectEqual(@as(u8, 2), @intFromEnum(Effect.Phase.send));
-    try testing.expectEqual(@as(u8, 3), @intFromEnum(Effect.Phase.apply));
-    try testing.expectEqual(@as(u8, 4), @intFromEnum(Effect.Phase.notify));
+    try testing.expectEqual(@as(u8, 1), @backingInt(Effect.Phase.persist));
+    try testing.expectEqual(@as(u8, 2), @backingInt(Effect.Phase.send));
+    try testing.expectEqual(@as(u8, 3), @backingInt(Effect.Phase.apply));
+    try testing.expectEqual(@as(u8, 4), @backingInt(Effect.Phase.notify));
 }
 
 test "node: a higher-term response from a peer steps down and persists exactly once" {
@@ -239,7 +239,7 @@ const Rejected = struct { message: Message, expected: anyerror };
 
 const gap_entries = [_]Entry{entry(2, 1, "")};
 const future_entries = [_]Entry{entry(1, 4, "")};
-const fat_entries = [_]Entry{entry(1, 1, "z" ** 33)};
+const fat_entries = [_]Entry{entry(1, 1, &@as([33]u8, @splat('z')))};
 // One more entry than `message_limits.entries_max`, each contiguous and in term.
 const over_count = [_]Entry{
     entry(1, 1, ""), entry(2, 1, ""), entry(3, 1, ""), entry(4, 1, ""), entry(5, 1, ""),
@@ -463,7 +463,7 @@ fn stream_step(rig: *Rig, model: *Model, random: std.Random, ticks_left: *u32) !
     const effects = try rig.receive(&draw.message);
     try fixtures.expect_effects_ordered(effects, config);
     if (!draw.adopts) return try testing.expectEqual(@as(usize, 0), effects.items.len);
-    model.term = @intFromEnum(draw.message.header().term);
+    model.term = @backingInt(draw.message.header().term);
     model.vote = 0;
     const saved = try fixtures.only_hard_state(effects);
     try testing.expectEqual(fixtures.hard_state_of(model.term, 0, 0), saved);

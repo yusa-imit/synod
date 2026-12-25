@@ -393,7 +393,7 @@ pub const Network = struct {
     }
 
     fn index_of(network: *const Network, id: NodeId) u8 {
-        const raw = @intFromEnum(id);
+        const raw = @backingInt(id);
         assert(raw >= 1);
         assert(raw <= network.options.nodes_count);
         return @intCast(raw - 1);
@@ -498,7 +498,7 @@ pub const Network = struct {
         std.mem.writeInt(u64, record[8..16], meta.at_ms, .little);
         record[16] = meta.from_index;
         record[17] = meta.to_index;
-        record[18] = @intFromEnum(std.meta.activeTag(message.*));
+        record[18] = @backingInt(std.meta.activeTag(message.*));
         network.trace = std.hash.Wyhash.hash(network.trace, &record);
         assert(meta.used);
         assert(meta.from_index != meta.to_index);

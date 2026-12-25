@@ -199,9 +199,9 @@ pub fn step_response(node: *Node, reply: *const AppendResponse) void {
     const round = node.rounds.records[records_base(node, slot) + at];
     switch (reply.outcome) {
         .accepted => |matched| {
-            const m = @intFromEnum(matched);
-            if (m < @intFromEnum(round.prev)) return;
-            if (m > @intFromEnum(round.last_sent)) return;
+            const m = @backingInt(matched);
+            if (m < @backingInt(round.prev)) return;
+            if (m > @backingInt(round.last_sent)) return;
             assert(m < std.math.maxInt(u64)); // `last_sent` is a log index, far below the limit.
             remove_record(node, slot, at);
             // A new match may complete a quorum: persist the commit before the next send.
@@ -251,7 +251,7 @@ pub fn step_snapshot_response(node: *Node, reply: *const SnapshotResponse) void 
     // compacted past that point meanwhile: then a newer snapshot (above `match`) is in flight.
     if (slot_of(node, peer)) |now| {
         const q = &node.progress[now];
-        if (q.state == .snapshot) assert(@intFromEnum(q.next) > @intFromEnum(q.match) + 1);
+        if (q.state == .snapshot) assert(@backingInt(q.next) > @backingInt(q.match) + 1);
     }
     assert(node.effects_len <= effects_response_max);
 }
@@ -347,7 +347,7 @@ fn check_invariants_rounds(node: *const Node, slot: u32) InvariantError!void {
     for (node.rounds.records[base..][0..live]) |round| {
         if (round.id >= node.rounds.id_next) return error.InvariantInflightOverflow;
         if (round.sent_tick > node.rounds.ticks) return error.InvariantInflightOverflow;
-        if (@intFromEnum(round.prev) > @intFromEnum(round.last_sent)) {
+        if (@backingInt(round.prev) > @backingInt(round.last_sent)) {
             return error.InvariantProgressOrder;
         }
         if (round.last_sent.order(node.log.last_index()) == .gt) {
@@ -364,20 +364,20 @@ fn send_slot(node: *Node, slot: u32, peer: NodeId) void {
     const p = &node.progress[slot];
     if (!p.can_send()) return;
 
-    const last = @intFromEnum(node.log.last_index());
-    var first = @intFromEnum(p.next) - 1; // `next >= 1` is a `Progress` invariant.
+    const last = @backingInt(node.log.last_index());
+    var first = @backingInt(p.next) - 1; // `next >= 1` is a `Progress` invariant.
     assert(first <= last); // The leader's log is the longest a peer can match.
     // A peer behind the compacted prefix needs an InstallSnapshot (plan 005 item 5); the log
     // keeps `snapshot_trailing` entries for slight lag. A pipelining peer waits for its window
     // to time out; an idle one falls back to probing, which may land inside the log.
-    if (first < @intFromEnum(node.log.base.index) and p.state == .replicate) {
+    if (first < @backingInt(node.log.base.index) and p.state == .replicate) {
         if (p.inflight_count > 0) return;
         p.on_timeout();
-        first = @intFromEnum(p.next) - 1;
+        first = @backingInt(p.next) - 1;
     }
-    if (first < @intFromEnum(node.log.base.index)) return snapshot_module.send(node, slot, peer);
+    if (first < @backingInt(node.log.base.index)) return snapshot_module.send(node, slot, peer);
     const stop = @min(last, first + node.config.message_limits.entries_max);
-    const prev_term = node.log.term_at(@enumFromInt(first)) catch |err| switch (err) {
+    const prev_term = node.log.term_at(@fromBackingInt(@intCast(first))) catch |err| switch (err) {
         // `first >= log.base.index` was just checked.
         error.LogCompacted => unreachable,
     };
@@ -387,19 +387,19 @@ fn send_slot(node: *Node, slot: u32, peer: NodeId) void {
     node.rounds.id_next = round + 1;
     node.rounds.records[records_base(node, slot) + p.inflight_count] = .{
         .id = round,
-        .prev = @enumFromInt(first),
-        .last_sent = @enumFromInt(stop),
+        .prev = @fromBackingInt(@intCast(first)),
+        .last_sent = @fromBackingInt(@intCast(stop)),
         .sent_tick = node.rounds.ticks,
     };
     node.emit(.{ .send = .{ .append_entries = .{
         .header = node.header_to(peer),
-        .prev_log_index = @enumFromInt(first),
+        .prev_log_index = @fromBackingInt(@intCast(first)),
         .prev_log_term = prev_term,
         .leader_commit = node.commit_index,
         .round = round,
-        .entries = node.log.range(@enumFromInt(first), @enumFromInt(stop)),
+        .entries = node.log.range(@fromBackingInt(first), @fromBackingInt(stop)),
     } } });
-    p.on_send(@enumFromInt(stop));
+    p.on_send(@fromBackingInt(@intCast(stop)));
 }
 
 /// Times out `slot`'s window when its oldest live round is old enough: `election_ticks`, or

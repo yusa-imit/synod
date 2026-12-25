@@ -28,7 +28,7 @@ pub const Progress = struct {
     /// Preconditions: `inflight_max >= 1`; `leader_last_index < maxInt(u64)` so `next` exists.
     pub fn init(leader_last_index: Index, inflight_max: u32) Progress {
         assert(inflight_max >= 1);
-        assert(@intFromEnum(leader_last_index) < std.math.maxInt(u64));
+        assert(@backingInt(leader_last_index) < std.math.maxInt(u64));
 
         const p: Progress = .{
             .match = .zero,
@@ -37,7 +37,7 @@ pub const Progress = struct {
             .inflight_count = 0,
             .inflight_max = inflight_max,
         };
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match));
+        assert(@backingInt(p.next) > @backingInt(p.match));
         assert(p.inflight_count == 0);
         return p;
     }
@@ -62,8 +62,8 @@ pub const Progress = struct {
     /// Preconditions: `can_send()`; `next - 1 <= last_sent < maxInt(u64)`.
     pub fn on_send(p: *Progress, last_sent: Index) void {
         assert(p.can_send());
-        assert(@intFromEnum(last_sent) >= @intFromEnum(p.next) - 1);
-        assert(@intFromEnum(last_sent) < std.math.maxInt(u64));
+        assert(@backingInt(last_sent) >= @backingInt(p.next) - 1);
+        assert(@backingInt(last_sent) < std.math.maxInt(u64));
 
         p.inflight_count += 1;
         switch (p.state) {
@@ -72,7 +72,7 @@ pub const Progress = struct {
             .snapshot => unreachable, // `can_send()` is false in `.snapshot`.
         }
         assert(p.inflight_count <= p.inflight_max);
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match));
+        assert(@backingInt(p.next) > @backingInt(p.match));
     }
 
     /// The follower accepted through `matched`. Frees one in-flight slot (saturating, so a
@@ -86,18 +86,18 @@ pub const Progress = struct {
     /// and requires `prev_log_index <= matched <= last index of that request` and
     /// `matched < maxInt(u64)`.
     pub fn on_accepted(p: *Progress, matched: Index) bool {
-        assert(@intFromEnum(matched) < std.math.maxInt(u64));
+        assert(@backingInt(matched) < std.math.maxInt(u64));
         assert(p.inflight_count <= p.inflight_max);
 
         const match_before = p.match;
         p.inflight_count -|= 1;
-        p.match = @enumFromInt(@max(@intFromEnum(p.match), @intFromEnum(matched)));
-        p.next = @enumFromInt(@max(@intFromEnum(p.next), @intFromEnum(p.match) + 1));
+        p.match = @fromBackingInt(@intCast(@max(@backingInt(p.match), @backingInt(matched))));
+        p.next = @fromBackingInt(@intCast(@max(@backingInt(p.next), @backingInt(p.match) + 1)));
         p.state = .replicate;
 
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match));
-        assert(@intFromEnum(p.match) >= @intFromEnum(match_before));
-        return @intFromEnum(p.match) > @intFromEnum(match_before);
+        assert(@backingInt(p.next) > @backingInt(p.match));
+        assert(@backingInt(p.match) >= @backingInt(match_before));
+        return @backingInt(p.match) > @backingInt(match_before);
     }
 
     /// Where to resume after a rejection of a request whose `prev_log_index` was `prev_log_index`:
@@ -105,14 +105,14 @@ pub const Progress = struct {
     /// itself when the follower's log was shorter (`conflict.index == .zero`, no hint).
     /// Precondition: `prev_log_index >= 1`. The result is in `[1, prev_log_index]`.
     pub fn backtrack_hint(conflict: Conflict, prev_log_index: Index) Index {
-        const prev = @intFromEnum(prev_log_index);
+        const prev = @backingInt(prev_log_index);
         assert(prev >= 1);
 
-        const at = @intFromEnum(conflict.index);
+        const at = @backingInt(conflict.index);
         const result = if (at == 0) prev else @min(at, prev);
         assert(result >= 1);
         assert(result <= prev);
-        return @enumFromInt(result);
+        return @fromBackingInt(@intCast(result));
     }
 
     /// The follower rejected a request with `prev_log_index`, carrying `conflict`. A stale
@@ -126,22 +126,22 @@ pub const Progress = struct {
     /// record of the round (never from the peer's message), and deliver at most one response
     /// per round.
     pub fn on_rejected(p: *Progress, conflict: Conflict, prev_log_index: Index) bool {
-        const prev = @intFromEnum(prev_log_index);
-        assert(@intFromEnum(p.next) >= 1);
+        const prev = @backingInt(prev_log_index);
+        assert(@backingInt(p.next) >= 1);
         assert(p.inflight_count <= p.inflight_max);
 
         if (p.state == .snapshot) return false; // No append is in flight to be rejected.
-        if (prev <= @intFromEnum(p.match)) return false;
-        if (prev >= @intFromEnum(p.next)) return false;
-        if (p.state == .probe and prev != @intFromEnum(p.next) - 1) return false;
+        if (prev <= @backingInt(p.match)) return false;
+        if (prev >= @backingInt(p.next)) return false;
+        if (p.state == .probe and prev != @backingInt(p.next) - 1) return false;
         assert(prev >= 1); // prev > match >= 0, so backtrack_hint's precondition holds.
 
-        const hint = @intFromEnum(backtrack_hint(conflict, prev_log_index));
-        p.next = @enumFromInt(@max(@intFromEnum(p.match) + 1, hint));
+        const hint = @backingInt(backtrack_hint(conflict, prev_log_index));
+        p.next = @fromBackingInt(@intCast(@max(@backingInt(p.match) + 1, hint)));
         p.state = .probe;
         p.inflight_count = 0;
 
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match));
+        assert(@backingInt(p.next) > @backingInt(p.match));
         assert(p.can_send());
         return true;
     }
@@ -163,8 +163,8 @@ pub const Progress = struct {
     /// flight and `snapshot_index` is above `match` and below `maxInt(u64)`.
     pub fn on_snapshot_sent(p: *Progress, snapshot_index: Index) void {
         assert(p.inflight_count == 0);
-        assert(@intFromEnum(snapshot_index) > @intFromEnum(p.match));
-        assert(@intFromEnum(snapshot_index) < std.math.maxInt(u64));
+        assert(@backingInt(snapshot_index) > @backingInt(p.match));
+        assert(@backingInt(snapshot_index) < std.math.maxInt(u64));
 
         p.state = .snapshot;
         p.next = snapshot_index.next();
@@ -178,15 +178,15 @@ pub const Progress = struct {
     /// is `match_index`, `next` stays past it, nothing is in flight and the state is `.probe`.
     /// Anything else changes nothing and returns false.
     pub fn on_snapshot_acked(p: *Progress, match_index: Index) bool {
-        assert(@intFromEnum(p.next) >= 1);
+        assert(@backingInt(p.next) >= 1);
         assert(p.inflight_count <= p.inflight_max);
         if (p.state != .snapshot) return false;
-        if (@intFromEnum(match_index) != @intFromEnum(p.next) - 1) return false;
+        if (@backingInt(match_index) != @backingInt(p.next) - 1) return false;
 
         p.match = match_index;
         p.state = .probe;
         p.inflight_count = 0;
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match));
+        assert(@backingInt(p.next) > @backingInt(p.match));
         assert(p.can_send());
         return true;
     }
@@ -208,7 +208,7 @@ pub const Progress = struct {
 
     fn is_valid(p: *const Progress) bool {
         assert(p.inflight_max >= 1);
-        assert(@intFromEnum(p.match) < std.math.maxInt(u64)); // A valid match has a next above it.
+        assert(@backingInt(p.match) < std.math.maxInt(u64)); // A valid match has a next above it.
 
         p.check_invariants() catch return false;
         return true;
@@ -221,11 +221,11 @@ pub const Progress = struct {
         assert(p.inflight_max >= 1);
 
         if (p.next == Index.zero) return error.InvariantProgressOrder;
-        if (@intFromEnum(p.match) >= @intFromEnum(p.next)) return error.InvariantProgressOrder;
+        if (@backingInt(p.match) >= @backingInt(p.next)) return error.InvariantProgressOrder;
         if (p.inflight_count > p.inflight_max) return error.InvariantInflightOverflow;
         if (p.state != .replicate and p.inflight_count > 1) return error.InvariantInflightOverflow;
 
-        assert(@intFromEnum(p.next) > @intFromEnum(p.match)); // Every rule above passed.
+        assert(@backingInt(p.next) > @backingInt(p.match)); // Every rule above passed.
         assert(p.state == .replicate or p.inflight_count <= 1);
     }
 };

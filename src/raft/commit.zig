@@ -52,8 +52,8 @@ fn advance_once(node: *Node) bool {
     assert(node.role == .leader);
     assert(node.progress_len <= node.progress.len);
     const sets = &node.configuration;
-    const commit_before = @intFromEnum(node.commit_index);
-    const last = @intFromEnum(node.log.last_index());
+    const commit_before = @backingInt(node.commit_index);
+    const last = @backingInt(node.log.last_index());
     assert(commit_before <= last);
 
     var voter_matches: [types.voters_max]u64 = undefined;
@@ -67,17 +67,17 @@ fn advance_once(node: *Node) bool {
     assert(quorum <= last); // No peer matches beyond the leader's log.
     if (quorum <= commit_before) return false;
     assert(node.log.base.index.order(node.commit_index) != .gt); // Base <= snapshot <= applied.
-    const quorum_term = node.log.term_at(@enumFromInt(quorum)) catch |err| switch (err) {
+    const quorum_term = node.log.term_at(@fromBackingInt(quorum)) catch |err| switch (err) {
         // `quorum > commit_before >= log.base.index`: the base never passes the applied index,
         // which never passes the commit index, so `quorum` is above the base.
         error.LogCompacted => unreachable,
     };
     if (quorum_term != node.term) return false; // Figure 8.
 
-    node.commit_index = @enumFromInt(quorum);
+    node.commit_index = @fromBackingInt(@intCast(quorum));
     node.emit_hard_state();
-    assert(@intFromEnum(node.commit_index) > commit_before);
-    assert(@intFromEnum(node.commit_index) <= last);
+    assert(@backingInt(node.commit_index) > commit_before);
+    assert(@backingInt(node.commit_index) <= last);
     return true;
 }
 
@@ -86,18 +86,18 @@ fn advance_once(node: *Node) bool {
 /// the node follows and `last_new` is inside the log. `leader_commit` is peer data: any value.
 pub fn advance_follower(node: *Node, leader_commit: Index, last_new: u64) void {
     assert(node.role == .follower);
-    const last = @intFromEnum(node.log.last_index());
+    const last = @backingInt(node.log.last_index());
     assert(last_new <= last);
-    const commit_before = @intFromEnum(node.commit_index);
+    const commit_before = @backingInt(node.commit_index);
     assert(commit_before <= last);
 
-    const target = @min(@intFromEnum(leader_commit), last_new);
+    const target = @min(@backingInt(leader_commit), last_new);
     if (target <= commit_before) return;
 
-    node.commit_index = @enumFromInt(target);
+    node.commit_index = @fromBackingInt(@intCast(target));
     node.emit_hard_state();
-    assert(@intFromEnum(node.commit_index) > commit_before);
-    assert(@intFromEnum(node.commit_index) <= last);
+    assert(@backingInt(node.commit_index) > commit_before);
+    assert(@backingInt(node.commit_index) <= last);
 }
 
 /// Emits one `apply` for `(applied_index, commit_index]` and marks it applied; emits nothing
@@ -105,10 +105,10 @@ pub fn advance_follower(node: *Node, leader_commit: Index, last_new: u64) void {
 /// everything but the trailing `leader_changed` effects. Precondition (asserted): applied is
 /// within commit, commit within the log, and a free effect slot exists when there is work.
 pub fn apply_ready(node: *Node) void {
-    const applied = @intFromEnum(node.applied_index);
-    const commit = @intFromEnum(node.commit_index);
+    const applied = @backingInt(node.applied_index);
+    const commit = @backingInt(node.commit_index);
     assert(applied <= commit);
-    assert(commit <= @intFromEnum(node.log.last_index()));
+    assert(commit <= @backingInt(node.log.last_index()));
     if (applied == commit) return;
 
     assert(node.effects_len < node.effects.len);
@@ -143,12 +143,12 @@ fn fill_matches(node: *const Node, set: []const NodeId, out: *[types.voters_max]
 fn match_of(node: *const Node, voter: NodeId) u64 {
     assert(voter != .none);
     assert(node.role == .leader);
-    if (voter == node.config.id) return @intFromEnum(node.log.last_index());
+    if (voter == node.config.id) return @backingInt(node.log.last_index());
     // Every voter of either set other than self got a `Progress` in `leader.start`, and
     // `slot_of` searches that same set, so a miss is a broken invariant, not an input.
     const slot = leader_module.slot_of(node, voter) orelse unreachable;
     assert(slot < node.progress_len);
-    return @intFromEnum(node.progress[slot].match);
+    return @backingInt(node.progress[slot].match);
 }
 
 const std = @import("std");

@@ -318,7 +318,7 @@ test "reconfigure: survivors keep their progress and removed peers are never sen
                     sends_to_removed += @intFromBool(request.header.to == node_id(2));
                     if (request.header.to == node_id(3)) {
                         // Peer 3 had matched 2 before the swap; it resumes there, not at zero.
-                        try testing.expect(@intFromEnum(request.prev_log_index) >= 2);
+                        try testing.expect(@backingInt(request.prev_log_index) >= 2);
                         resumed = true;
                     }
                 },
@@ -575,7 +575,7 @@ test "reconfigure: a learner gets append_entries but its ack and grants never co
 // ---- model ---------------------------------------------------------------------------------
 
 fn id_less(_: void, a: NodeId, b: NodeId) bool {
-    return @intFromEnum(a) < @intFromEnum(b);
+    return @backingInt(a) < @backingInt(b);
 }
 
 /// A seeded random target over node ids 1..8: 1..5 voters (node 1 in with probability 3/4) and
@@ -617,7 +617,7 @@ fn run_model(seed: u64) !void {
         var voters: [5]NodeId = undefined;
         var learners: [2]NodeId = undefined;
         const target = random_target(random, &voters, &learners);
-        const last = @intFromEnum(rig.node.status().last_index);
+        const last = @backingInt(rig.node.status().last_index);
 
         const live = try propose_change(&rig, &target);
         var saved: [32]node_module.Effect = undefined;

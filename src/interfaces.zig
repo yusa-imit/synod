@@ -44,7 +44,7 @@ pub const SnapshotRecord = struct {
 /// struct (a zero-sized one has no distinct address to erase).
 fn impl_type(comptime P: type) type {
     const info = @typeInfo(P);
-    if (info != .pointer or info.pointer.size != .one or info.pointer.is_const) {
+    if (info != .pointer or info.pointer.size != .one or info.pointer.attrs.@"const") {
         @compileError("interface init expects a mutable single-item pointer *T, found " ++
             @typeName(P));
     }
@@ -67,12 +67,13 @@ fn return_compatible(comptime Actual: type, comptime Expected: type) bool {
     const expected = @typeInfo(Expected);
     if (actual != .error_union or expected != .error_union) return false;
     if (actual.error_union.payload != expected.error_union.payload) return false;
-    const actual_errors = @typeInfo(actual.error_union.error_set).error_set orelse return false;
-    const expected_errors = @typeInfo(expected.error_union.error_set).error_set orelse
+    const actual_errors = @typeInfo(actual.error_union.error_set).error_set.error_names orelse
+        return false;
+    const expected_errors = @typeInfo(expected.error_union.error_set).error_set.error_names orelse
         return true;
     inline for (actual_errors) |actual_error| {
         const found = inline for (expected_errors) |expected_error| {
-            if (comptime std.mem.eql(u8, actual_error.name, expected_error.name)) break true;
+            if (comptime std.mem.eql(u8, actual_error, expected_error)) break true;
         } else false;
         if (!found) return false;
     }
@@ -91,13 +92,13 @@ fn require_method(
     const method = @typeInfo(@TypeOf(@field(T, name)));
     if (method != .@"fn") @compileError(where ++ " must be a method");
     const function = method.@"fn";
-    if (function.params.len != params.len + 1) {
+    if (function.param_types.len != params.len + 1) {
         @compileError(where ++ " has the wrong parameter count");
     }
-    if (function.params[0].type != *T) @compileError(where ++ " must take self as *" ++
+    if (function.param_types[0] != *T) @compileError(where ++ " must take self as *" ++
         @typeName(T));
     inline for (params, 1..) |Param, i| {
-        if (function.params[i].type != Param) {
+        if (function.param_types[i] != Param) {
             @compileError(where ++ " parameter type mismatch, expected " ++ @typeName(Param));
         }
     }
@@ -455,13 +456,13 @@ pub const LogStore = struct {
     pub fn append(self: LogStore, entries: []const Entry) WriteError!void {
         assert(entries.len > 0);
         const last_before = self.last_index();
-        const first: u64 = @intFromEnum(last_before.next());
+        const first: u64 = @backingInt(last_before.next());
         var term_floor: u64 = 0;
         for (entries, 0..) |entry, offset| {
-            assert(@intFromEnum(entry.index) == first + offset);
+            assert(@backingInt(entry.index) == first + offset);
             assert(entry.term != Term.zero);
-            assert(@intFromEnum(entry.term) >= term_floor);
-            term_floor = @intFromEnum(entry.term);
+            assert(@backingInt(entry.term) >= term_floor);
+            term_floor = @backingInt(entry.term);
         }
         self.vtable.append(self.ptr, entries) catch |err| {
             switch (err) {
@@ -481,7 +482,7 @@ pub const LogStore = struct {
         assert(from != Index.zero);
         assert(from.order(last_before.next()) != .gt);
         try self.vtable.truncate(self.ptr, from);
-        assert(@intFromEnum(self.last_index()) == @intFromEnum(from) - 1);
+        assert(@backingInt(self.last_index()) == @backingInt(from) - 1);
     }
 
     /// The entry at `index`; `data` is borrowed until the next mutating call. Precondition:

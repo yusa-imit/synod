@@ -83,17 +83,17 @@ pub fn link_of(from: usize, to: usize) Network.Link {
 pub fn header(from: u64, to: u64, term: u64) Header {
     return .{
         .protocol_version = types.protocol_version_current,
-        .term = @enumFromInt(term),
-        .from = @enumFromInt(from),
-        .to = @enumFromInt(to),
+        .term = @fromBackingInt(@intCast(term)),
+        .from = @fromBackingInt(@intCast(from)),
+        .to = @fromBackingInt(@intCast(to)),
     };
 }
 
 pub fn vote(from: u64, to: u64, term: u64) Message {
     return .{ .request_vote = .{
         .header = header(from, to, term),
-        .last_log_index = @enumFromInt(3),
-        .last_log_term = @enumFromInt(2),
+        .last_log_index = @fromBackingInt(3),
+        .last_log_term = @fromBackingInt(2),
     } };
 }
 
@@ -104,9 +104,9 @@ pub fn vote_response(from: u64, to: u64, term: u64, granted: bool) Message {
 pub fn append(from: u64, to: u64, term: u64, entries: []const Entry) Message {
     return .{ .append_entries = .{
         .header = header(from, to, term),
-        .prev_log_index = @enumFromInt(11),
-        .prev_log_term = @enumFromInt(4),
-        .leader_commit = @enumFromInt(9),
+        .prev_log_index = @fromBackingInt(11),
+        .prev_log_term = @fromBackingInt(4),
+        .leader_commit = @fromBackingInt(9),
         .round = 77,
         .entries = entries,
     } };
@@ -114,8 +114,8 @@ pub fn append(from: u64, to: u64, term: u64, entries: []const Entry) Message {
 
 pub fn entry_of(index: u64, term: u64, data: []const u8) Entry {
     return .{
-        .index = @enumFromInt(index),
-        .term = @enumFromInt(term),
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(@intCast(term)),
         .kind = .normal,
         .data = data,
     };
@@ -182,7 +182,7 @@ pub const Spec = struct {
 /// A random message from node id `from` to node id `to`, tagged with `term` (a unique serial).
 pub fn random_spec(prng: *Prng, from: u64, to: u64, term: u64) Spec {
     var spec: Spec = undefined;
-    spec.kind = @enumFromInt(prng.uint_less_than(5));
+    spec.kind = @fromBackingInt(@intCast(prng.uint_less_than(5)));
     spec.from = from;
     spec.to = to;
     spec.term = term;
@@ -206,9 +206,9 @@ pub fn seen_of(message: *const Message, at_ms: u64) Seen {
     const head = message.header();
     return .{
         .at_ms = at_ms,
-        .from = @intFromEnum(head.from),
-        .to = @intFromEnum(head.to),
-        .term = @intFromEnum(head.term),
+        .from = @backingInt(head.from),
+        .to = @backingInt(head.to),
+        .term = @backingInt(head.term),
         .kind = std.meta.activeTag(message.*),
     };
 }
@@ -270,7 +270,7 @@ pub fn commit_max(simulation: *const Simulation, nodes_count: u8) u64 {
     var most: u64 = 0;
     for (0..nodes_count) |slot| {
         const status = simulation.status(@intCast(slot)) orelse continue;
-        most = @max(most, @intFromEnum(status.commit_index));
+        most = @max(most, @backingInt(status.commit_index));
     }
     return most;
 }
@@ -290,7 +290,7 @@ pub fn propose_to_leader(
     const slot = leader_among(simulation, members) orelse return error.TestUnexpectedResult;
     try simulation.propose(io, slot, data);
     const status = simulation.status(slot) orelse return error.TestUnexpectedResult;
-    return @intFromEnum(status.last_index);
+    return @backingInt(status.last_index);
 }
 
 /// Steps one event at a time until the clock reaches `time_ms`, running every property check

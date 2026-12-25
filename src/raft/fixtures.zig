@@ -37,15 +37,15 @@ const Rng = interfaces.Rng;
 const Term = types.Term;
 
 pub fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 pub fn term(value: u64) Term {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 pub fn node_id(value: u64) NodeId {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 pub fn entry(index: u64, term_value: u64, data: []const u8) Entry {
@@ -262,7 +262,7 @@ pub fn expect_effects_ordered(effects: Effects, node_config: Config) !void {
     try testing.expect(effects.items.len <= effects_capacity(node_config));
     var previous: u8 = 0;
     for (effects.items) |*effect| {
-        const phase: u8 = @intFromEnum(effect.phase());
+        const phase: u8 = @backingInt(effect.phase());
         try testing.expect(phase >= previous);
         previous = phase;
     }
@@ -337,7 +337,7 @@ pub fn expect_pre_vote(
     const extra: usize = @intFromBool(leader_cleared);
     try testing.expectEqual(targets.len + extra, effects.items.len);
     try testing.expectEqual(@as(u32, 0), count_effects(effects, .save_hard_state));
-    var seen = [_]u32{0} ** 8;
+    var seen: [8]u32 = @splat(0);
     for (effects.items[0..targets.len]) |effect| {
         const request = switch (effect) {
             .send => |message| switch (message) {
@@ -351,7 +351,7 @@ pub fn expect_pre_vote(
         try testing.expectEqual(config.protocol_version, request.header.protocol_version);
         try testing.expectEqual(idx(last_index), request.last_log_index);
         try testing.expectEqual(term(last_term), request.last_log_term);
-        seen[@intFromEnum(request.header.to)] += 1;
+        seen[@backingInt(request.header.to)] += 1;
     }
     for (targets) |target| try testing.expectEqual(@as(u32, 1), seen[target]);
     if (leader_cleared) {
@@ -406,7 +406,7 @@ pub fn append_to(effects: Effects, to: u64) !AppendRequest {
 }
 
 pub fn last_of(request: AppendRequest) u64 {
-    return @intFromEnum(request.prev_log_index) + request.entries.len;
+    return @backingInt(request.prev_log_index) + request.entries.len;
 }
 
 pub fn index_of(effects: Effects, tag: std.meta.Tag(Effect)) ?usize {
@@ -566,14 +566,14 @@ pub fn elect_checked(rig: *Rig, grants: []const u64) !Effects {
         if (guard >= 40) return error.TestUnexpectedResult;
         _ = try step_checked(rig, .tick);
     }
-    const would_be = @intFromEnum(rig.node.status().term) + 1;
+    const would_be = @backingInt(rig.node.status().term) + 1;
     var used: usize = 0;
     while (rig.node.status().role == .pre_candidate) : (used += 1) {
         if (used >= grants.len) return error.TestUnexpectedResult;
         const grant = pre_vote_response(grants[used], 1, would_be, true);
         _ = try receive_checked(rig, &grant);
     }
-    const at = @intFromEnum(rig.node.status().term);
+    const at = @backingInt(rig.node.status().term);
     var effects: Effects = .{ .items = &.{} };
     used = 0;
     while (rig.node.status().role == .candidate) : (used += 1) {
@@ -590,9 +590,9 @@ pub fn elect_checked(rig: *Rig, grants: []const u64) !Effects {
 pub fn accept(rig: *Rig, request: AppendRequest) !Effects {
     const reply: Message = .{ .append_entries_response = .{
         .header = header_of(
-            @intFromEnum(request.header.to),
+            @backingInt(request.header.to),
             1,
-            @intFromEnum(rig.node.status().term),
+            @backingInt(rig.node.status().term),
         ),
         .round = request.round,
         .outcome = .{ .accepted = idx(last_of(request)) },

@@ -55,7 +55,7 @@ fn expect_drained(kv: *workload_module.KvStateMachine, expected: []const Expecte
     const records = kv.drain();
     try testing.expectEqual(expected.len, records.len);
     for (records, expected) |record, want| {
-        try testing.expectEqual(want.index, @intFromEnum(record.index));
+        try testing.expectEqual(want.index, @backingInt(record.index));
         try testing.expectEqual(want.entry_fingerprint, record.entry_fingerprint);
         try testing.expectEqual(want.command, record.command);
         try testing.expectEqual(want.result, record.result);
@@ -138,7 +138,7 @@ fn kv_run(seed: u64, totals: *KvTotals) !void {
     try rig.init(gpa, keys, applied_max);
     defer rig.deinit(gpa);
 
-    var registers = [_]u64{0} ** 8;
+    var registers: [8]u64 = @splat(0);
     var undrained: [applied_max]Expected = undefined;
     var undrained_len: usize = 0;
     var undrained_corrupt: u32 = 0;
@@ -152,7 +152,7 @@ fn kv_run(seed: u64, totals: *KvTotals) !void {
         }
         if (prng.chance(3)) {
             rig.kv.reset();
-            registers = [_]u64{0} ** 8;
+            registers = @splat(0);
             undrained_len = 0; // the machine is volatile: undrained records are void
             undrained_corrupt = 0;
             totals.resets += 1;

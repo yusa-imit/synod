@@ -107,7 +107,7 @@ fn expect_campaign(effects: Effects, new_term: u64, peers: u32) !void {
 /// Ticks to the election tick of a follower with timeout 10 and checks it is a bare pre-vote.
 fn start_pre_vote(rig: *Rig, last: [2]u64, targets: []const u64) !void {
     try ticks_quiet(rig, rig.node.config.election_ticks - 1);
-    const would_be = @intFromEnum(rig.node.status().term) + 1;
+    const would_be = @backingInt(rig.node.status().term) + 1;
     try fixtures.expect_pre_vote(try tick(rig), would_be, last[0], last[1], targets, false);
 }
 

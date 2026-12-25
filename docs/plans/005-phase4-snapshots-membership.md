@@ -105,7 +105,7 @@ Every code item is one PR with a failing test first; `zig build test`, `zig fmt 
 ## Done when
 
 - `zig build`, `zig build test`, `zig build tidy`, `zig build bench`, `zig fmt --check`,
-  `zig build sim -Dseeds=1000` green on 0.16.0; all CI jobs green on `main`.
+  `zig build sim -Dseeds=1000` green on 0.17.1; all CI jobs green on `main`.
 - `docs/adr/0009-*.md` and `src/raft/{snapshot,membership,read}.zig` exist;
   `grep -rn 'log_entries_max = 256' src/sim/` prints nothing.
 - Latest `sim-nightly.yml` run succeeded; 4A, 4B, 4D, ReadIndex ticked in `000-inherited.md`;

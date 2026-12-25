@@ -88,14 +88,14 @@ fn elect(rig: *Rig, cluster: u64) !Effects {
         try testing.expect(guard < 40);
         _ = try tick(rig);
     }
-    const would_be = @intFromEnum(rig.node.status().term) + 1;
+    const would_be = @backingInt(rig.node.status().term) + 1;
     var peer: u64 = 2;
     while (rig.node.status().role == .pre_candidate) : (peer += 1) {
         try testing.expect(peer <= cluster);
         _ = try recv(rig, fixtures.pre_vote_response(peer, 1, would_be, true));
     }
     try testing.expectEqual(Role.candidate, rig.node.status().role);
-    const at = @intFromEnum(rig.node.status().term);
+    const at = @backingInt(rig.node.status().term);
     var effects: Effects = .{ .items = &.{} };
     peer = 2;
     while (rig.node.status().role == .candidate) : (peer += 1) {
@@ -435,9 +435,9 @@ test "leader: a max-size entry is sent intact and the proposal buffer is not kep
     _ = try elect(&rig, 3);
     try replicate_all(&rig, 2, 1, 2);
 
-    var data = [_]u8{'y'} ** 32;
+    var data: [32]u8 = @splat('y');
     const effects = try propose(&rig, &data);
-    const want = [_]Entry{fixtures.entry(2, 1, &([_]u8{'y'} ** 32))};
+    const want = [_]Entry{fixtures.entry(2, 1, &@as([32]u8, @splat('y')))};
     var buffer: [4]AppendRequest = undefined;
     const requests = try appends(effects, &buffer);
     @memset(&data, '!'); // The leader copied the bytes at propose time.
@@ -688,9 +688,9 @@ test "leader: an oversized proposal is ProposeTooLarge with no log, progress or 
     _ = try elect(&rig, 3);
     try replicate_all(&rig, 2, 1, 2);
 
-    const too_big = [_]u8{'q'} ** 33; // entry_bytes_max + 1
+    const too_big: [33]u8 = @splat('q'); // entry_bytes_max + 1
     try expect_rejected(&rig, &too_big, error.ProposeTooLarge);
-    const exact = [_]u8{'q'} ** 32; // The boundary itself is accepted.
+    const exact: [32]u8 = @splat('q'); // The boundary itself is accepted.
     try testing.expectEqual(@as(usize, 3), (try propose(&rig, &exact)).items.len);
 }
 
@@ -700,7 +700,7 @@ test "leader: a full byte arena or slot table is ProposeLogFull with nothing sen
     defer rig.deinit(testing.allocator);
     _ = try elect(&rig, 3);
     try replicate_all(&rig, 2, 1, 2);
-    const half = [_]u8{'b'} ** 32;
+    const half: [32]u8 = @splat('b');
     _ = try propose(&rig, &half);
     _ = try propose(&rig, &half); // 64 of 64 bytes used.
     try expect_rejected(&rig, "x", error.ProposeLogFull);

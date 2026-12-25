@@ -142,8 +142,8 @@ test "sim snapshots: compaction on with a snapshot buffer one byte short is Work
 }
 
 test "sim snapshots: the plant names exist and are additive" {
-    try testing.expectEqual(@as(u8, 6), @intFromEnum(Plant.restore_drops_key));
-    try testing.expectEqual(@as(u8, 5), @intFromEnum(Plant.ack_uncommitted));
+    try testing.expectEqual(@as(u8, 6), @backingInt(Plant.restore_drops_key));
+    try testing.expectEqual(@as(u8, 5), @backingInt(Plant.ack_uncommitted));
 }
 
 // ---- compaction in a run -----------------------------------------------------------------------
@@ -176,8 +176,8 @@ test "sim snapshots: a follower cut off across two compactions catches up by ins
     try testing.expect(stats.installs >= 1);
     try testing.expect(stats.snapshots >= 2);
     const status = simulation.status(2) orelse return error.TestUnexpectedResult;
-    try testing.expect(@intFromEnum(status.snapshot_index) >= snapshot_entries_min);
-    try testing.expect(@intFromEnum(status.applied_index) > 2 * snapshot_entries_min);
+    try testing.expect(@backingInt(status.snapshot_index) >= snapshot_entries_min);
+    try testing.expect(@backingInt(status.applied_index) > 2 * snapshot_entries_min);
     try fx.check_all(&simulation);
     try simulation.check(.linearizability);
     try expect_converged(&simulation);

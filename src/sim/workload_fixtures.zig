@@ -34,8 +34,8 @@ pub fn get(client: u16, key: u16, op_id: u32) Command {
 pub fn entry_of(index: u64, command: *const Command, storage: *[command_bytes]u8) Entry {
     workload_module.encode(command, storage);
     return .{
-        .index = @enumFromInt(index),
-        .term = @enumFromInt(1),
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(1),
         .kind = .normal,
         .data = storage,
     };
@@ -43,13 +43,18 @@ pub fn entry_of(index: u64, command: *const Command, storage: *[command_bytes]u8
 
 /// A log entry of any kind and bytes.
 pub fn raw_entry(index: u64, kind: types.EntryKind, data: []const u8) Entry {
-    return .{ .index = @enumFromInt(index), .term = @enumFromInt(1), .kind = kind, .data = data };
+    return .{
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(1),
+        .kind = kind,
+        .data = data,
+    };
 }
 
 /// The `Applied` a node would hand `Workload.applied` for `command` at `index`.
 pub fn record_of(index: u64, command: ?Command, result: u64) Applied {
     return .{
-        .index = @enumFromInt(index),
+        .index = @fromBackingInt(@intCast(index)),
         .entry_fingerprint = index * 31 + 7,
         .command = command,
         .result = result,
@@ -58,7 +63,7 @@ pub fn record_of(index: u64, command: ?Command, result: u64) Applied {
 }
 
 pub fn invocation(node: u8, index: u64, event: u64) Invocation {
-    return .{ .node_index = node, .log_index = @enumFromInt(index), .event_index = event };
+    return .{ .node_index = node, .log_index = @fromBackingInt(index), .event_index = event };
 }
 
 /// A `KvStateMachine` in place.

@@ -169,9 +169,9 @@ test "network: the delivered message equals the sent one, entry bytes included" 
     const got = rig.network.pop_due() orelse return error.TestUnexpectedResult;
     try testing.expect(fx.message_eql(&sent, got));
     const head = got.header();
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(head.from));
-    try testing.expectEqual(@as(u64, 2), @intFromEnum(head.to));
-    try testing.expectEqual(@as(u64, 5), @intFromEnum(head.term));
+    try testing.expectEqual(@as(u64, 1), @backingInt(head.from));
+    try testing.expectEqual(@as(u64, 2), @backingInt(head.to));
+    try testing.expectEqual(@as(u64, 5), @backingInt(head.term));
     try testing.expectEqual(@as(usize, 3), got.append_entries.entries.len);
     try testing.expectEqualStrings("0123456789abcdef", got.append_entries.entries[2].data);
 }
@@ -192,8 +192,8 @@ test "network: the network owns a copy, so mutating or freeing the source change
     try testing.expect(got.* == .append_entries);
     try testing.expectEqualStrings("xy", got.append_entries.entries[0].data);
     try testing.expectEqualStrings("zw", got.append_entries.entries[1].data);
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(got.append_entries.entries[0].index));
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(got.header().term));
+    try testing.expectEqual(@as(u64, 1), @backingInt(got.append_entries.entries[0].index));
+    try testing.expectEqual(@as(u64, 1), @backingInt(got.header().term));
 }
 
 test "network: a message at the entries and entry-bytes limits survives intact" {
@@ -254,7 +254,7 @@ test "network: next_due_ms is the earliest due time and advances as messages lea
     try testing.expectEqual(@as(?u64, fx.start_ms + 5), rig.network.next_due_ms());
     rig.advance(3);
     const first = rig.network.pop_due() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(first.header().term));
+    try testing.expectEqual(@as(u64, 1), @backingInt(first.header().term));
     try testing.expect(rig.network.pop_due() == null);
     try testing.expectEqual(@as(?u64, fx.start_ms + 7), rig.network.next_due_ms());
 }
@@ -467,7 +467,7 @@ test "network: a send during processing does not overwrite the borrowed delivery
     for (0..6) |_| { // Fills the table and overflows it: every slot is touched.
         rig.network.send(&fx.append(2, 1, 9, &other));
         try testing.expect(fx.message_eql(&original, borrowed));
-        try testing.expectEqual(@as(u64, 2), @intFromEnum(borrowed.header().term));
+        try testing.expectEqual(@as(u64, 2), @backingInt(borrowed.header().term));
     }
     try testing.expectEqualStrings("keep", borrowed.append_entries.entries[0].data);
     try testing.expectEqualStrings("me", borrowed.append_entries.entries[1].data);
@@ -509,7 +509,7 @@ test "network: reachability is judged at delivery, not at send" {
     rig.network.heal();
     rig.advance(3);
     const landed = rig.network.pop_due() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 1), @intFromEnum(landed.header().term));
+    try testing.expectEqual(@as(u64, 1), @backingInt(landed.header().term));
     rig.network.send(&fx.vote(1, 2, 2)); // Sent while reachable, cut before it lands.
     rig.advance(2);
     rig.network.cut(link);
@@ -528,7 +528,7 @@ test "network: pop_due skips a cut message and returns the next deliverable one"
     rig.network.send(&fx.vote(1, 3, 3));
     rig.advance(5);
     const got = rig.network.pop_due() orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(u64, 3), @intFromEnum(got.header().term));
+    try testing.expectEqual(@as(u64, 3), @backingInt(got.header().term));
     try testing.expect(rig.network.pop_due() == null);
     try expect_stats(&rig.network, .{ .sent = 3, .delivered = 1, .dropped_cut = 2 });
     try testing.expectEqual(@as(u32, 0), rig.network.in_flight());
@@ -700,7 +700,7 @@ test "network: forge_votes grants a denied request_vote_response and nothing els
     defer rig.deinit(testing.allocator);
     const denied = try deliver_one(&rig, &fx.vote_response(2, 1, 3, false));
     try testing.expect(denied.request_vote_response.granted);
-    try testing.expectEqual(@as(u64, 3), @intFromEnum(denied.header().term));
+    try testing.expectEqual(@as(u64, 3), @backingInt(denied.header().term));
     const granted = try deliver_one(&rig, &fx.vote_response(3, 1, 3, true));
     try testing.expect(granted.request_vote_response.granted);
     const pre: Message = .{ .pre_vote_response = .{
@@ -741,7 +741,7 @@ test "network: flip_data flips exactly one byte of the first non-empty entry" {
     try testing.expectEqual(@as(u32, 1), differing);
     try testing.expectEqualStrings("world", got.entries[2].data);
     try testing.expectEqualStrings("hello", entries[1].data); // The sender's bytes are untouched.
-    try testing.expectEqual(@as(u64, 11), @intFromEnum(got.prev_log_index));
+    try testing.expectEqual(@as(u64, 11), @backingInt(got.prev_log_index));
     try testing.expectEqual(@as(u64, 77), got.round);
 }
 

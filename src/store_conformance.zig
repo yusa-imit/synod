@@ -47,15 +47,15 @@ pub fn conformance(store: LogStore) !void {
 }
 
 fn idx(value: u64) Index {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn term(value: u64) Term {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn node(value: u64) NodeId {
-    return @enumFromInt(value);
+    return @fromBackingInt(@intCast(value));
 }
 
 fn entry(index: u64, term_value: u64, data: []const u8) Entry {
