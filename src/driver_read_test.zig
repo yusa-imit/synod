@@ -47,8 +47,8 @@ const Wire = struct {
     pub fn send(self: *Wire, message: *const Message) void {
         switch (message.*) {
             .append_entries => |request| {
-                const last = @intFromEnum(request.prev_log_index) + request.entries.len;
-                self.latest[@intFromEnum(request.header.to)] = .{
+                const last = @backingInt(request.prev_log_index) + request.entries.len;
+                self.latest[@backingInt(request.header.to)] = .{
                     .round = request.round,
                     .last = last,
                 };
@@ -163,7 +163,7 @@ const H = struct {
             try h.tick();
         }
         try testing.expectEqual(raft.Role.pre_candidate, h.status().role);
-        const would_be = @intFromEnum(h.status().term) + 1;
+        const would_be = @backingInt(h.status().term) + 1;
         try h.receive(&fx.pre_vote_response(2, 1, would_be, true));
         try testing.expectEqual(raft.Role.candidate, h.status().role);
         try h.receive(&fx.vote_response(2, 1, would_be, true));
@@ -173,7 +173,7 @@ const H = struct {
     /// Peer `peer` accepts the latest `append_entries` the driver sent it.
     fn answer(h: *H, peer: u64) !void {
         const sent = h.wire.latest[peer] orelse return error.TestUnexpectedResult;
-        const term = @intFromEnum(h.status().term);
+        const term = @backingInt(h.status().term);
         const reply: Message = .{ .append_entries_response = .{
             .header = fx.header_of(peer, 1, term),
             .round = sent.round,
@@ -258,7 +258,7 @@ test "driver: a higher term fails every pending read in the step that deposes th
     try h.expect_done(&.{});
     try testing.expectEqual(@as(u32, 2), h.status().reads_pending);
 
-    try h.receive(&fx.heartbeat(2, 1, @intFromEnum(h.status().term) + 1));
+    try h.receive(&fx.heartbeat(2, 1, @backingInt(h.status().term) + 1));
 
     try h.expect_done(&.{ done(77, 1, .failed), done(78, 1, .failed) });
     try testing.expectEqual(raft.Role.follower, h.status().role);
@@ -339,7 +339,7 @@ test "driver: a whole read cycle allocates nothing after init" {
     try h.beat();
     try h.answer(2);
     try h.expect_done(&.{done(5, 1, .ready)});
-    try h.receive(&fx.heartbeat(2, 1, @intFromEnum(h.status().term) + 1));
+    try h.receive(&fx.heartbeat(2, 1, @backingInt(h.status().term) + 1));
 
     try testing.expectEqual(allocations, failing.alloc_index);
 }

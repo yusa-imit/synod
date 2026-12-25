@@ -44,7 +44,7 @@ pub const Seen = struct {
         for (effects.items) |effect| switch (effect) {
             .send => |message| switch (message) {
                 .append_entries => |sent| {
-                    seen.latest[@intFromEnum(sent.header.to)] = sent;
+                    seen.latest[@backingInt(sent.header.to)] = sent;
                     seen.count += 1;
                 },
                 else => {},
@@ -129,7 +129,7 @@ pub fn beat(rig: *Rig, seen: *Seen, first: Effects) !void {
 }
 
 pub fn term_now(rig: *const Rig) u64 {
-    return @intFromEnum(rig.node.status().term);
+    return @backingInt(rig.node.status().term);
 }
 
 pub const rejection: AppendOutcome = .{ .rejected = .{ .index = .zero, .term = .zero } };

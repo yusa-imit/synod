@@ -269,7 +269,7 @@ test "read: check_invariants rejects a read index above the commit index" {
     defer rig.deinit(testing.allocator);
     try read_module.register(&rig.node, 1);
 
-    const commit = @intFromEnum(rig.node.status().commit_index);
+    const commit = @backingInt(rig.node.status().commit_index);
     rig.node.reads.pending[0].read.index = idx(commit + 1); // Corrupted.
 
     try testing.expectError(error.InvariantReadOrder, rig.node.check_invariants());
@@ -484,7 +484,7 @@ const Run = struct {
             return false;
         }
         model.ctx[model.len] = run.next_ctx;
-        model.index[model.len] = @intFromEnum(node.status().commit_index);
+        model.index[model.len] = @backingInt(node.status().commit_index);
         model.round_min[model.len] = node.rounds.id_next;
         model.len += 1;
         run.next_ctx += 1;
