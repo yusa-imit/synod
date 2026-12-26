@@ -1,12 +1,17 @@
 //! tools/sim.zig — the seed sweep behind `zig build sim` (plan 004 item 7).
 //!
-//! `zig build sim [-Dseeds=N] [-Dseed=S] [-Dseed_start=S] [-Dplant=NAME]` runs `Simulation`
-//! over `N` consecutive seeds (default 1000) of the stress preset: 3 or 5 nodes, a lossy
-//! duplicating network, seeded crashes (some torn), partitions and proposals, 10 s of virtual
-//! time per seed. The first failing seed stops the sweep: its `Report` goes to stderr with the
-//! replay command and the process exits 1. `-Dseed=S` replays exactly one seed.
+//! `zig build sim [-Dseeds=N] [-Dseed=S] [-Dseed_start=S] [-Dplant=NAME] [-Djobs=J]` runs
+//! `Simulation` over `N` consecutive seeds (default 1000) of the stress preset: 3 or 5 nodes, a
+//! lossy duplicating network, seeded crashes (some torn), partitions and proposals, logs that
+//! are compacted into snapshots, 10 s of virtual time per seed. A failing seed stops the sweep:
+//! the `Report` of the lowest one goes to stderr with the replay command and the process exits
+//! 1. So does a sweep in which a fault or a snapshot path never ran (`Summary.unused`): it would
+//! be green for the wrong reason. `-Dseed=S` replays exactly one seed.
 //!
 //! `-Dplant=NAME` plants a fault (`sim.Plant`) to prove the sweep bites: it must fail.
+//!
+//! Threads: `jobs` workers (one per CPU by default) take the seeds in ascending order. Each seed
+//! is a simulation of its own, so the outcome does not depend on how many there are.
 //!
 //! Allocation and ownership: `run_sweep` allocates only inside `sim.run_seed` and frees
 //! everything before it returns; `Config` and `Outcome` are plain values.
@@ -24,6 +29,13 @@ pub const duration_ms_default: u64 = 10_000;
 /// Seeds a sweep runs when `-Dseeds` is absent.
 pub const seeds_count_default: u64 = 1000;
 
+/// The most workers a sweep has.
+pub const jobs_max: u32 = 64;
+
+/// A sweep of at least so many seeds has to run every path that `Summary.unused` names. The rarest
+/// one, an install, happens in more than half of the seeds.
+pub const seeds_unused_min: u64 = 50;
+
 pub const Config = struct {
     /// First seed of the window; the window is `[seed_first, seed_first + seeds_count)`.
     seed_first: u64,
@@ -33,11 +45,14 @@ pub const Config = struct {
     plant: sim.Plant,
     /// Virtual milliseconds simulated per seed, at least 1.
     duration_ms: u64,
+    /// Seeds that run at the same time, within `1..=jobs_max`; null for one per CPU.
+    jobs: ?u32,
 };
 
 pub const ParseError = error{
     ArgsTooMany,
     FlagUnknown,
+    JobsInvalid,
     PlantUnknown,
     SeedsCountZero,
     ValueInvalid,
@@ -53,6 +68,37 @@ pub const Summary = struct {
     truncates: u64,
     proposed: u64,
     applied: u64,
+    snapshots: u64,
+    installs: u64,
+
+    pub const zero: Summary = std.mem.zeroes(Summary);
+
+    fn add(summary: *Summary, stats: *const sim.Stats) void {
+        summary.seeds += 1;
+        summary.events += stats.events;
+        summary.crashes += stats.crashes;
+        summary.partitions += stats.partitions;
+        summary.truncates += stats.truncates;
+        summary.proposed += stats.proposed;
+        summary.applied += stats.applied;
+        summary.snapshots += stats.snapshots;
+        summary.installs += stats.installs;
+    }
+
+    fn merge(summary: *Summary, other: *const Summary) void {
+        inline for (@typeInfo(Summary).@"struct".field_names) |name| {
+            @field(summary, name) += @field(other, name);
+        }
+    }
+
+    /// The name of a total that is zero, or null: a path that no seed has run, so that a green
+    /// sweep says nothing about it.
+    pub fn unused(summary: *const Summary) ?[]const u8 {
+        inline for (@typeInfo(Summary).@"struct".field_names) |name| {
+            if (@field(summary, name) == 0) return name;
+        }
+        return null;
+    }
 };
 
 pub const Outcome = union(enum) {
@@ -60,9 +106,9 @@ pub const Outcome = union(enum) {
     failed: sim.Report,
 };
 
-/// Parses `--seeds=N`, `--seed=S` (one seed), `--seed-start=S`, `--plant=NAME`; `args` excludes
-/// the program name. A flag may appear once, `--seed` excludes `--seeds`, and the window must fit
-/// in a `u64`.
+/// Parses `--seeds=N`, `--seed=S` (one seed), `--seed-start=S`, `--plant=NAME`, `--jobs=J`;
+/// `args` excludes the program name. A flag may appear once, `--seed` excludes `--seeds`, and the
+/// window must fit in a `u64`.
 pub fn parse_args(args: []const []const u8) ParseError!Config {
     if (args.len > flags_count) return error.ArgsTooMany;
     var config: Config = .{
@@ -70,6 +116,7 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
         .seeds_count = seeds_count_default,
         .plant = .none,
         .duration_ms = duration_ms_default,
+        .jobs = null,
     };
     var seen: [flags_count]bool = @splat(false);
     for (args) |arg| {
@@ -86,6 +133,11 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
             .seed_start => config.seed_first = try parse_u64(value),
             .plant => config.plant = std.meta.stringToEnum(sim.Plant, value) orelse
                 return error.PlantUnknown,
+            .jobs => {
+                const jobs = try parse_u64(value);
+                if (jobs == 0 or jobs > jobs_max) return error.JobsInvalid;
+                config.jobs = @intCast(jobs);
+            },
         }
     }
     if (seen[@backingInt(Flag.seeds)] and seen[@backingInt(Flag.seed)]) {
@@ -101,12 +153,14 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
 }
 
 /// The flags; `parse_args` marks each seen by its ordinal.
-const Flag = enum(u8) { seeds, seed, seed_start, plant };
+const Flag = enum(u8) { seeds, seed, seed_start, plant, jobs };
 
 const flags_count = @typeInfo(Flag).@"enum".field_names.len;
 
 /// Prefix of each flag, indexed by `Flag`; the value follows it.
-const flag_prefixes = [flags_count][]const u8{ "--seeds=", "--seed=", "--seed-start=", "--plant=" };
+const flag_prefixes = [flags_count][]const u8{
+    "--seeds=", "--seed=", "--seed-start=", "--plant=", "--jobs=",
+};
 
 fn flag_of(arg: []const u8) ?Flag {
     for (flag_prefixes, 0..) |prefix, index| {
@@ -121,8 +175,10 @@ fn parse_u64(value: []const u8) ParseError!u64 {
     };
 }
 
-/// The sweep's `Options` for `seed`: `Options.sweep` plus seeded crashes, partitions and
-/// proposals. Every fault field is spelled out so a library default cannot move the sweep.
+/// The sweep's `Options` for `seed`: `Options.sweep` plus seeded crashes, partitions, proposals
+/// and snapshots. Every fault field is spelled out so a library default cannot move the sweep.
+/// The nodes take a snapshot every 8, 16 or 32 entries and keep none, a quarter or half of them
+/// below it. Every eighth seed takes none, so that its log runs full.
 pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     var options = sim.Options.sweep(seed);
     options.plant = plant;
@@ -135,33 +191,94 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
         .partition_ms_max = 800,
     };
     options.proposals = .{ .interval_ms_max = 200, .data_bytes = 2 };
+    if (seed % 8 != 7) {
+        const entries_min = @as(u32, 8) << @intCast(seed / 2 % 3);
+        const trailing = [_]u32{ 0, entries_min / 4, entries_min / 2 };
+        options.compact(entries_min, trailing[@intCast(seed / 6 % 3)]);
+    }
     assert(options.faults.crash_percent + options.faults.partition_percent <= 100);
     assert(options.plant == plant);
     return options;
 }
 
-/// Runs the window of `config`; stops at the first failing seed.
+/// What the workers of one sweep share.
+const Sweep = struct {
+    io: Io,
+    gpa: Allocator,
+    config: *const Config,
+    /// Offset of the next seed to run.
+    next: std.atomic.Value(u64),
+    /// Offset of the lowest seed that has failed, `seeds_count` if none has.
+    failed: std.atomic.Value(u64),
+
+    /// Runs seeds until none is left or a lower one has failed. Seeds are taken in ascending
+    /// order and a taken one is always finished, so the lowest failing seed is the same however
+    /// many workers there are.
+    fn work(sweep: *Sweep, result: *Outcome) void {
+        const config = sweep.config;
+        var summary: Summary = .zero;
+        for (0..config.seeds_count) |_| {
+            const offset = sweep.next.fetchAdd(1, .monotonic);
+            if (offset >= sweep.failed.load(.monotonic)) break;
+            const options = stress_options(config.seed_first + offset, config.plant);
+            var report: sim.Report = undefined;
+            const run = sim.run_seed(sweep.io, sweep.gpa, &options, config.duration_ms, &report);
+            const stats = run catch {
+                assert(report.seed == options.seed);
+                _ = sweep.failed.fetchMin(offset, .monotonic);
+                result.* = .{ .failed = report };
+                return;
+            };
+            summary.add(&stats);
+        }
+        result.* = .{ .passed = summary };
+    }
+};
+
+/// Runs the window of `config` and reports its lowest failing seed, if any.
 pub fn run_sweep(io: Io, gpa: Allocator, config: *const Config) Outcome {
     assert(config.seeds_count > 0);
     assert(config.seed_first <= std.math.maxInt(u64) - config.seeds_count);
-    var summary: Summary = std.mem.zeroes(Summary);
-    var report: sim.Report = undefined;
-    for (0..config.seeds_count) |offset| {
-        const seed = config.seed_first + offset;
-        const options = stress_options(seed, config.plant);
-        const stats = sim.run_seed(io, gpa, &options, config.duration_ms, &report) catch {
-            assert(report.seed == seed);
-            return .{ .failed = report };
+    var sweep: Sweep = .{
+        .io = io,
+        .gpa = gpa,
+        .config = config,
+        .next = .init(0),
+        .failed = .init(config.seeds_count),
+    };
+    const cpus: usize = std.Thread.getCpuCount() catch 1;
+    const jobs: usize = config.jobs orelse @min(cpus, jobs_max);
+    assert(jobs >= 1);
+    assert(jobs <= jobs_max);
+
+    var results: [jobs_max]Outcome = undefined;
+    var workers: Io.Group = .init;
+    for (results[1..jobs]) |*result| {
+        // Without another thread the seeds are left to the ones there are.
+        workers.concurrent(io, Sweep.work, .{ &sweep, result }) catch {
+            result.* = .{ .passed = .zero };
         };
-        summary.seeds += 1;
-        summary.events += stats.events;
-        summary.crashes += stats.crashes;
-        summary.partitions += stats.partitions;
-        summary.truncates += stats.truncates;
-        summary.proposed += stats.proposed;
-        summary.applied += stats.applied;
     }
-    assert(summary.seeds == config.seeds_count);
+    sweep.work(&results[0]);
+    workers.await(io) catch |err| switch (err) {
+        error.Canceled => unreachable, // Nobody cancels the task of the sweep.
+    };
+    return outcome_merge(results[0..jobs]);
+}
+
+/// The report of the lowest seed that failed, or else the totals of all.
+fn outcome_merge(results: []const Outcome) Outcome {
+    assert(results.len >= 1);
+    assert(results.len <= jobs_max);
+    var summary: Summary = .zero;
+    var failed: ?sim.Report = null;
+    for (results) |*result| switch (result.*) {
+        .passed => |*part| summary.merge(part),
+        .failed => |report| {
+            if (failed == null or report.seed < failed.?.seed) failed = report;
+        },
+    };
+    if (failed) |report| return .{ .failed = report };
     return .{ .passed = summary };
 }
 
@@ -172,11 +289,12 @@ pub fn write_outcome(out: *Io.Writer, config: *const Config, outcome: *const Out
         .passed => |summary| {
             assert(summary.seeds == config.seeds_count);
             try out.print("sim: ok: {d} seeds [{d}, {d}), {d} ms each: events={d} crashes={d} " ++
-                "partitions={d} truncates={d} proposed={d} applied={d}\n", .{
+                "partitions={d} truncates={d} proposed={d} applied={d} snapshots={d} " ++
+                "installs={d}\n", .{
                 summary.seeds,      config.seed_first, config.seed_first + config.seeds_count,
                 config.duration_ms, summary.events,    summary.crashes,
                 summary.partitions, summary.truncates, summary.proposed,
-                summary.applied,
+                summary.applied,    summary.snapshots, summary.installs,
             });
         },
         .failed => |report| {
@@ -209,9 +327,14 @@ pub fn main(init: std.process.Init) !void {
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = Io.File.stdout().writer(init.io, &stdout_buffer);
     switch (outcome) {
-        .passed => {
+        .passed => |*summary| {
             try write_outcome(&stdout_writer.interface, &config, &outcome);
             try stdout_writer.interface.flush();
+            const unused = summary.unused() orelse return;
+            if (config.seeds_count < seeds_unused_min) return;
+            try err_out.print("sim: FAIL no seed has any {s}\n", .{unused});
+            try err_out.flush();
+            std.process.exit(1);
         },
         .failed => {
             try write_outcome(err_out, &config, &outcome);
@@ -229,6 +352,7 @@ test "parse_args: no flags is the default window of 1000 seeds from 0" {
     try testing.expectEqual(seeds_count_default, config.seeds_count);
     try testing.expectEqual(sim.Plant.none, config.plant);
     try testing.expectEqual(duration_ms_default, config.duration_ms);
+    try testing.expectEqual(@as(?u32, null), config.jobs);
 }
 
 test "parse_args: seeds, seed-start and plant are read" {
@@ -257,7 +381,9 @@ test "parse_args: every error variant is provoked" {
     try testing.expectError(error.ValueInvalid, parse_args(&.{ "--seed=1", "--seeds=2" }));
     try testing.expectError(error.PlantUnknown, parse_args(&.{"--plant=nope"}));
     try testing.expectError(error.SeedsCountZero, parse_args(&.{"--seeds=0"}));
-    try testing.expectError(error.ArgsTooMany, parse_args(&.{ "a", "b", "c", "d", "e" }));
+    try testing.expectError(error.JobsInvalid, parse_args(&.{"--jobs=0"}));
+    try testing.expectError(error.JobsInvalid, parse_args(&.{"--jobs=65"}));
+    try testing.expectError(error.ArgsTooMany, parse_args(&.{ "a", "b", "c", "d", "e", "f" }));
     try testing.expectError(error.WindowOverflow, parse_args(&.{
         "--seed-start=18446744073709551615",
         "--seeds=2",
@@ -276,12 +402,29 @@ test "stress_options: crashes, partitions and proposals are all switched on" {
     try testing.expectEqual(sim.Plant.lose_synced_hard_state, planted.plant);
 }
 
+test "stress_options: seven of eight seeds compact their logs, in nine ways" {
+    var off: u32 = 0;
+    var seen: [33][17]bool = @splat(@splat(false));
+    for (0..144) |seed| {
+        const config = stress_options(seed, .none).raft;
+        if (config.snapshot_entries_min == 0) off += 1;
+        seen[config.snapshot_entries_min][config.snapshot_trailing] = true;
+    }
+    try testing.expectEqual(@as(u32, 144 / 8), off);
+    var ways: u32 = 0;
+    for (seen) |row| for (row) |used| {
+        ways += @intFromBool(used);
+    };
+    try testing.expectEqual(@as(u32, 1 + 9), ways); // `off` is one of them.
+}
+
 test "run_sweep: honest seeds pass and the sweep is not vacuous" {
     const config: Config = .{
         .seed_first = 0,
         .seeds_count = 20,
         .plant = .none,
         .duration_ms = duration_ms_default,
+        .jobs = null,
     };
     const outcome = run_sweep(testing.io, testing.allocator, &config);
     const summary = switch (outcome) {
@@ -293,10 +436,7 @@ test "run_sweep: honest seeds pass and the sweep is not vacuous" {
     };
     try testing.expectEqual(@as(u64, 20), summary.seeds);
     try testing.expect(summary.events > 0);
-    try testing.expect(summary.crashes > 0);
-    try testing.expect(summary.partitions > 0);
-    try testing.expect(summary.proposed > 0);
-    try testing.expect(summary.applied > 0);
+    try testing.expectEqual(@as(?[]const u8, null), summary.unused());
 }
 
 test "run_sweep: a planted lost synced write fails with the seed named" {
@@ -305,6 +445,7 @@ test "run_sweep: a planted lost synced write fails with the seed named" {
         .seeds_count = 200,
         .plant = .lose_synced_hard_state,
         .duration_ms = duration_ms_default,
+        .jobs = null,
     };
     const outcome = run_sweep(testing.io, testing.allocator, &config);
     const report = switch (outcome) {
@@ -325,16 +466,36 @@ test "run_sweep: a planted lost synced write fails with the seed named" {
     try testing.expect(std.mem.find(u8, out.buffered(), "-Dplant=lose_synced_hard_state") != null);
 }
 
-test "run_sweep: one window run twice gives the same summary" {
+test "run_sweep: one window gives the same summary each time, with any number of workers" {
     const config: Config = .{
         .seed_first = 77,
         .seeds_count = 5,
         .plant = .none,
         .duration_ms = duration_ms_default,
+        .jobs = 1,
     };
     const first = run_sweep(testing.io, testing.allocator, &config);
     const second = run_sweep(testing.io, testing.allocator, &config);
     try testing.expectEqual(first, second);
+
+    var many = config;
+    many.jobs = 4;
+    try testing.expectEqual(first, run_sweep(testing.io, testing.allocator, &many));
+}
+
+test "run_sweep: a restore that drops a key fails, and always at the same seed" {
+    var config: Config = .{
+        .seed_first = 0,
+        .seeds_count = 200,
+        .plant = .restore_drops_key,
+        .duration_ms = duration_ms_default,
+        .jobs = 1,
+    };
+    const first = run_sweep(testing.io, testing.allocator, &config);
+    try testing.expectEqual(@as(sim.Error, error.StateMachineSafety), first.failed.violation);
+    config.jobs = 4;
+    const second = run_sweep(testing.io, testing.allocator, &config);
+    try testing.expectEqual(first.failed, second.failed);
 }
 
 test "write_outcome: a green sweep prints the totals" {
@@ -343,6 +504,7 @@ test "write_outcome: a green sweep prints the totals" {
         .seeds_count = 3,
         .plant = .none,
         .duration_ms = duration_ms_default,
+        .jobs = null,
     };
     const outcome: Outcome = .{ .passed = .{
         .seeds = 3,
@@ -352,10 +514,14 @@ test "write_outcome: a green sweep prints the totals" {
         .truncates = 3,
         .proposed = 4,
         .applied = 5,
+        .snapshots = 6,
+        .installs = 0,
     } };
+    try testing.expectEqualStrings("installs", outcome.passed.unused().?);
     var buffer: [512]u8 = undefined;
     var out = Io.Writer.fixed(&buffer);
     try write_outcome(&out, &config, &outcome);
     try testing.expect(std.mem.find(u8, out.buffered(), "ok: 3 seeds [0, 3)") != null);
     try testing.expect(std.mem.find(u8, out.buffered(), "crashes=1") != null);
+    try testing.expect(std.mem.find(u8, out.buffered(), "snapshots=6") != null);
 }

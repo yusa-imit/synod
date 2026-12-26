@@ -37,14 +37,19 @@ jobs:
         run: zig build bench -- __ci_no_match__
       - name: Simulator sweep (1000 seeds)
         run: zig build sim -Dseeds=1000
-      - name: Simulator sweep catches a planted fault
+      - name: Simulator sweep catches planted faults
         run: |
           set -o pipefail
-          if zig build sim -Dseeds=200 -Dplant=lose_synced_hard_state 2>&1 | tee planted.log; then
-            echo "the planted fault passed the sweep"
-            exit 1
-          fi
-          grep -q 'FAIL seed=[0-9]* .* violation=ElectionSafety' planted.log
+          catches() {
+            if zig build sim -Dseeds=200 -Dplant="$1" 2>&1 | tee planted.log; then
+              echo "$1 passed the sweep"
+              exit 1
+            fi
+            grep -q "FAIL seed=[0-9]* .* violation=$2" planted.log
+          }
+          catches lose_synced_hard_state ElectionSafety
+          catches restore_drops_key StateMachineSafety
+          catches ack_uncommitted Linearizability
 
   cross-compile:
     name: Cross-compile (${{ matrix.target }})

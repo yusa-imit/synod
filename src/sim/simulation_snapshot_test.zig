@@ -17,8 +17,8 @@
 //!   - "Past 63 ops" is `Stats.committed_max > 63`: the highest log index any node committed,
 //!     which a `log_entries_max = 64` window cannot hold without compaction.
 //!
-//! Vacuity floors are the plan's: at least 30% of 1000 seeds past 63 ops and at least 20% with
-//! an install. Allocation: `std.testing.allocator` and `std.testing.io`; a leak fails the test.
+//! Vacuity floors are the plan's: at least 30% of the seeds past 63 ops and at least 20% with an
+//! install. Allocation: `std.testing.allocator` and `std.testing.io`; a leak fails the test.
 
 const std = @import("std");
 const testing = std.testing;
@@ -39,7 +39,7 @@ const gpa = testing.allocator;
 const three = [_]u8{ 0, 1, 2 };
 const duration_ms = 5_000;
 const keys_count = 4;
-const seeds_count = 1000;
+const seeds_count = 100; // `zig build sim` runs many more, with snapshots too.
 const snapshot_entries_min = 16;
 
 /// Switches compaction on in `options`: 64-entry logs, a snapshot every 16 applied entries
@@ -47,9 +47,7 @@ const snapshot_entries_min = 16;
 fn compacting(options: *Options) void {
     options.raft.log_entries_max = 64;
     options.raft.log_bytes_max = 64 * options.raft.message_limits.entry_bytes_max;
-    options.raft.snapshot_entries_min = snapshot_entries_min;
-    options.raft.snapshot_trailing = 4;
-    options.raft.message_limits.snapshot_bytes_max = KvStateMachine.snapshot_bytes(keys_count);
+    options.compact(snapshot_entries_min, 4);
 }
 
 /// A healthy lossless cluster, workload on, compaction on.
@@ -234,7 +232,7 @@ test "sim snapshots: the plant is inert while nothing installs a snapshot" {
 
 // ---- the sweep ---------------------------------------------------------------------------------
 
-test "sim snapshots: 1000 seeds with compaction on are green, past the log window, with installs" {
+test "sim snapshots: 100 seeds with compaction on are green, past the log window, with installs" {
     var seeds_past_window: u32 = 0;
     var seeds_installing: u32 = 0;
     var failed_seed: ?u64 = null; // The expectation below prints the seed that failed.

@@ -14,7 +14,7 @@ on:
         description: 'Seeds to run'
         default: '100000'
       plant:
-        description: 'Planted fault (none or lose_synced_hard_state); a planted run must fail'
+        description: 'Planted fault (none, lose_synced_hard_state, restore_drops_key, ...); it must fail'
         default: 'none'
 
 jobs:

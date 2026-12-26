@@ -173,9 +173,7 @@ pub const Options = struct {
                 .inflight_max = 4,
                 .log_entries_max = 64,
                 .log_bytes_max = 64 * workload_module.command_bytes,
-                // Compaction is off in the presets; a caller turns it on by setting
-                // `snapshot_entries_min`, `snapshot_trailing` and `message_limits.
-                // snapshot_bytes_max` (see `sim_snapshots.compaction_on`).
+                // Compaction is off in the presets; a caller turns it on with `compact`.
                 .snapshot_entries_min = 0,
                 .snapshot_trailing = 0,
                 .reads_max = 8,
@@ -228,6 +226,20 @@ pub const Options = struct {
         assert(options.network.delay_ms_max >= options.network.delay_ms_min);
         assert(options.network.loss_percent <= 100);
         return options;
+    }
+
+    /// Turns compaction on: a node takes a snapshot after every `entries_min` applied entries and
+    /// keeps `trailing` entries below it, and a message can carry one whole KV snapshot.
+    /// Preconditions: `trailing < entries_min`, below the log's slots; the workload's keys are set.
+    pub fn compact(options: *Options, entries_min: u32, trailing: u32) void {
+        assert(entries_min > 0);
+        assert(entries_min < options.raft.log_entries_max);
+        assert(trailing < entries_min);
+        options.raft.snapshot_entries_min = entries_min;
+        options.raft.snapshot_trailing = trailing;
+        options.raft.message_limits.snapshot_bytes_max =
+            KvStateMachine.snapshot_bytes(options.workload.keys_count);
+        assert(sim_snapshots.compaction_on(&options.raft));
     }
 };
 
