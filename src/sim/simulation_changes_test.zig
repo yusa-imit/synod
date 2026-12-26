@@ -133,6 +133,31 @@ test "settle: a member that the leader cannot reach is behind" {
     try testing.expectError(error.MemberBehind, simulation.settle(io, 2_000));
 }
 
+test "cut: a leader that nobody hears stops leading, and nothing it was given is lost silently" {
+    const options = members(8, 3);
+    var simulation: Simulation = undefined;
+    try simulation.init(io, gpa, &options);
+    defer simulation.deinit(io, gpa);
+    const leader = try leader_of(&simulation);
+    fx.isolate(&simulation, 3, leader);
+    const driver = &simulation.nodes[leader].driver;
+    const lost = try driver.propose(io, "x"); // It cannot know yet.
+    try testing.expectEqual(simulation.status(leader).?.last_index, lost.index);
+
+    // An election timeout is 10 ticks of 10 ms, an answer takes 10 ms at most.
+    try simulation.run_until(io, simulation.virtual_clock.time_ms + 130);
+    const status = simulation.status(leader).?;
+    try testing.expect(status.role != .leader);
+    try testing.expectEqual(lost.term, status.term);
+    try testing.expectError(error.ProposeNotLeader, driver.propose(io, "y"));
+
+    // The others go on, and what they put there instead has another term.
+    try simulation.settle(io, 5_000);
+    const node = &simulation.nodes[leader].driver.node;
+    try testing.expect(node.status().commit_index.order(lost.index) != .lt);
+    try testing.expect(try node.log.term_at(lost.index) != lost.term);
+}
+
 test "reads: a get by ReadIndex is answered and leaves no entry in the log" {
     var options = fx.sim_quiet(6, 3);
     options.workload = .{

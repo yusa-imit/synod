@@ -505,7 +505,7 @@ const Rig = struct {
 
     fn propose(rig: *Rig, data: []const u8) !void {
         rig.trace.len = 0;
-        try rig.driver.propose(testing.io, data);
+        _ = try rig.driver.propose(testing.io, data);
         try rig.settle();
     }
 

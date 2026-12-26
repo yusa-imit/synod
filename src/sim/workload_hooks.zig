@@ -112,7 +112,7 @@ pub fn command_event(
     const last_index = nodes[slot].driver.node.status().last_index;
     var bytes: [workload_module.command_bytes]u8 = undefined;
     workload_module.encode(&command, &bytes);
-    nodes[slot].driver.propose(io, &bytes) catch |err| switch (err) {
+    const at = nodes[slot].driver.propose(io, &bytes) catch |err| switch (err) {
         error.ProposeNotLeader, error.ProposeLogFull => {
             workload.rejected(&command);
             return .rejected;
@@ -139,8 +139,7 @@ pub fn command_event(
             return .{ .failed = .{ .slot = slot, .err = err } };
         },
     };
-    const status = nodes[slot].driver.node.status();
-    invoke(workload, &command, slot, status.last_index, event_index);
+    invoke(workload, &command, slot, at.index, event_index);
     return .proposed;
 }
 

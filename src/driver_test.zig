@@ -419,7 +419,10 @@ const Peer = struct {
 
     fn propose(peer: *Peer, data: []const u8) !void {
         peer.trace.len = 0;
-        try peer.driver.propose(testing.io, data);
+        const last = peer.status().last_index;
+        const at = try peer.driver.propose(testing.io, data);
+        try testing.expectEqual(last.next(), at.index);
+        try testing.expectEqual(peer.status().term, at.term);
         try peer.settle();
     }
 };

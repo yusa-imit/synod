@@ -273,7 +273,7 @@ test "driver: a read that is ready keeps its index while later proposals commit"
     defer h.deinit(testing.allocator);
     try h.lead();
     try h.read(77); // Index 1.
-    try h.driver.propose(testing.io, "x"); // Index 2, sent after the read.
+    _ = try h.driver.propose(testing.io, "x"); // Index 2, sent after the read.
     try h.check();
     try h.expect_done(&.{});
 

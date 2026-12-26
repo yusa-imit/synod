@@ -182,13 +182,7 @@ pub fn step_end(node: *Node) void {
     if (election.contains(node.configuration.voters, node.config.id)) return;
     if (node.configuration_index.order(node.commit_index) == .gt) return;
 
-    node.role = .follower;
-    node.leader = .none;
-    leader_module.reset(node);
-    node.election_reset();
-    node.emit(.{ .leader_changed = .none });
-    assert(node.role == .follower);
-    assert(node.progress_len == 0);
+    leader_module.step_down(node);
 }
 
 /// Whether this node asks for votes when it hears of no leader: a voter of its configuration does,
@@ -247,6 +241,7 @@ fn slot_ensure(node: *Node, peer: NodeId) void {
     node.progress[slot] = Progress.init(before_entry, node.config.inflight_max);
     node.peers[slot] = peer;
     node.reads.acked[slot] = 0; // A new peer has acked no round of ours.
+    node.rounds.heard[slot] = node.rounds.ticks; // It gets as long as the others to answer.
     const base = leader_module.records_base(node, slot);
     @memset(node.rounds.records[base..][0..node.config.inflight_max], Round.empty);
     node.progress_len = slot + 1;
@@ -259,6 +254,7 @@ fn slot_remove(node: *Node, slot: u32) void {
         node.progress[slot] = node.progress[last];
         node.peers[slot] = node.peers[last];
         node.reads.acked[slot] = node.reads.acked[last];
+        node.rounds.heard[slot] = node.rounds.heard[last];
         const to = leader_module.records_base(node, slot);
         const from = leader_module.records_base(node, last);
         const width = node.config.inflight_max;

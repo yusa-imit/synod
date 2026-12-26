@@ -208,6 +208,20 @@ decreases, so ready reads are a FIFO prefix; `read_ready` (then `read_failed`) a
 voter is ready in its registering step. Any step-down fails every pending read in that step.
 `InvariantReadOrder`: reads while not leading, over `reads_max`, index over commit, unordered.
 
+A read does not wait for a heartbeat (`ask_if_due`): it has every peer asked at once with an empty
+`append_entries` that takes no place in the peer's window (`leader.contact_all`). The reads that
+come before that is answered share the next such round, which leaves in the step that completes the
+first, so a read takes one round trip, two at most, and a lost round is made up for by the next
+heartbeat. A heartbeat goes to every peer too, in that same form when its window is full or it is
+being sent a snapshot: it would call an election otherwise.
+
+**A leader without a quorum (thesis §6.2).** A leader that has not heard from a joint-aware quorum
+for `election_ticks` steps down at its term (`leader.is_cut_off`, on every tick; a new peer counts
+as heard when it is added). Before, a leader that was cut off took writes that it could never
+commit until the cut healed. `Driver.propose` returns the index and term of the entry
+(`Driver.Proposed`), so that whoever waits for it can be told what became of it: committed when that
+term is applied there, lost when another is, unknown when the node has stopped leading.
+
 **Simulator (items 6, 10; amends ADR-008).** `KvStateMachine`: stream magic `"SKV1"` | version
 u8 | keys u16 | values u64 | crc32: `snapshot_magic`, `snapshot_version: u8 = 1`,
 `snapshot_bytes(keys_count: u16) u32` (`11 + 8 * keys`), `digest(kv) u64`, `value(kv, key:
@@ -224,7 +238,8 @@ is `op_id`; a failed or refused read is `rejected`). `workload_hooks.ProposeFail
 (`sim/changes.zig`, one `Driver.conf_change`), all nodes running all the time, from a cluster of
 `voters_first` voters. `Simulation.settle` mends everything after the run and wants a leader and
 every member at its last entry in time, else `NoLeader` or `MemberBehind`: the safety properties
-hold in a cluster that has stopped. `Workload.Reads` chooses between reads through the log and by
+hold in a cluster that has stopped. A node that leads though it has been cut off for longer than an
+election timeout is `LeaderWithoutQuorum`. `Workload.Reads` chooses between reads through the log and by
 ReadIndex; a failed read stays pending for good. `Stats` adds `snapshots`, `installs`, `changes`.
 A lone voter can append, commit and compact an entry in one step: the checker then takes its
 fingerprint from the node's own apply, which has to come in the same event.

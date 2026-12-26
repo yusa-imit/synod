@@ -38,6 +38,7 @@ const clock_module = @import("clock.zig");
 const crash_store_module = @import("crash_store.zig");
 const changes_module = @import("changes.zig");
 const invariants = @import("invariants.zig");
+const membership = @import("../raft/membership.zig");
 const network_module = @import("network.zig");
 const prng_module = @import("prng.zig");
 const linearizability_module = @import("linearizability.zig");
@@ -307,12 +308,15 @@ pub const LimitError = error{
     CheckInconclusive,
 };
 
-/// `Simulation.settle`: the cluster was whole and yet did not agree in time.
+/// The cluster was whole and yet did not agree in time (`Simulation.settle`), or a node went on
+/// leading alone.
 pub const LivenessError = error{
     /// No node leads a settled configuration.
     NoLeader,
     /// A member of the leader's configuration has not applied all of its log.
     MemberBehind,
+    /// A node leads though it has been cut off for longer than an election timeout.
+    LeaderWithoutQuorum,
 };
 
 /// Everything a node, its store or its state machine can report through a `Driver`.
@@ -376,6 +380,9 @@ pub const Simulation = struct {
     partitions: u32,
     proposed: u64,
     cut_slot: ?u8,
+    /// Since when it has led alone, with the configuration of which index (`check_cut`).
+    cut_since_ms: u64,
+    cut_configuration: types.Index,
     heal_at_ms: u64,
     propose_next_ms: u64,
     workload_prng: Prng,
@@ -480,6 +487,8 @@ pub const Simulation = struct {
         simulation.change_next_ms = std.math.maxInt(u64);
         simulation.changes = 0;
         simulation.settling = false;
+        simulation.cut_since_ms = 0;
+        simulation.cut_configuration = .zero;
         if (options.changes.interval_ms_max > 0) {
             const interval_ms_max: u64 = options.changes.interval_ms_max;
             simulation.change_next_ms = 1 + simulation.changes_prng.uint_less_than(interval_ms_max);
@@ -618,6 +627,29 @@ pub const Simulation = struct {
         unreachable; // Proof: each pass moves the clock by a millisecond or more.
     }
 
+    /// A node that is cut off from all others does not lead for much longer than an election
+    /// timeout, unless it is a quorum by itself or has just changed the members: the new ones get
+    /// as long to answer. Call after every tick.
+    fn check_cut(simulation: *Simulation) LivenessError!void {
+        const slot = simulation.cut_slot orelse return;
+        const now_ms = simulation.virtual_clock.time_ms;
+        const sim_node = &simulation.nodes[slot];
+        const node = &sim_node.driver.node;
+        const alone = !sim_node.down and node.role == .leader and
+            !membership.quorum_reached(&node.configuration, &.{node.config.id});
+        if (!alone or node.configuration_index != simulation.cut_configuration) {
+            simulation.cut_since_ms = now_ms;
+            simulation.cut_configuration = if (alone) node.configuration_index else .zero;
+            return;
+        }
+        // The last answers were on their way when it was cut off, and came between two ticks.
+        const ticks: u64 = node.config.election_ticks + 2;
+        const grace_ms = ticks * simulation.options.tick_ms;
+        if (now_ms - simulation.cut_since_ms > grace_ms + simulation.options.network.delay_ms_max) {
+            return error.LeaderWithoutQuorum;
+        }
+    }
+
     /// Whether the cluster agrees, see `settle`.
     fn check_settled(simulation: *const Simulation) LivenessError!void {
         const nodes = simulation.nodes[0..simulation.options.nodes_count];
@@ -655,10 +687,13 @@ pub const Simulation = struct {
         assert(node_index < simulation.options.nodes_count);
         assert(!simulation.nodes[node_index].down);
         simulation.failed_allowed();
-        simulation.nodes[node_index].driver.propose(io, data) catch |err| switch (err) {
+        _ = simulation.nodes[node_index].driver.propose(io, data) catch |err| switch (err) {
             error.ProposeNotLeader, error.ProposeTooLarge, error.ProposeLogFull => return err,
-            else => simulation.node_fault(io, node_index, err) catch |fault| {
-                return simulation.latch(fault);
+            else => blk: {
+                simulation.node_fault(io, node_index, err) catch |fault| {
+                    return simulation.latch(fault);
+                };
+                break :blk undefined;
             },
         };
         simulation.check_after() catch |err| return simulation.latch(err);
@@ -846,6 +881,7 @@ pub const Simulation = struct {
                     };
                     simulation.reads_collect(@intCast(slot));
                 }
+                try simulation.check_cut();
             },
             .restart => try simulation.node_restart(io, event.slot),
             .fault => simulation.fault_draw(io),
@@ -1016,6 +1052,8 @@ pub const Simulation = struct {
         assert(len == count - 1);
         simulation.network.set_partition(&.{victim}, storage[0..len]);
         simulation.cut_slot = victim;
+        simulation.cut_since_ms = simulation.virtual_clock.time_ms;
+        simulation.cut_configuration = .zero;
         simulation.partitions += 1;
         const duration_ms_max: u64 = simulation.options.faults.partition_ms_max;
         const duration_ms = 1 + prng.uint_less_than(duration_ms_max);
@@ -1049,7 +1087,7 @@ pub const Simulation = struct {
         simulation.propose_seq +%= 1;
         data[0] = simulation.propose_seq;
         const len = simulation.options.proposals.data_bytes;
-        simulation.nodes[slot].driver.propose(io, data[0..len]) catch |err| switch (err) {
+        _ = simulation.nodes[slot].driver.propose(io, data[0..len]) catch |err| switch (err) {
             error.ProposeNotLeader, error.ProposeLogFull => return,
             // `options_validate` bounds `data_bytes` by `entry_bytes_max`: a harness bug.
             error.ProposeTooLarge => return err,

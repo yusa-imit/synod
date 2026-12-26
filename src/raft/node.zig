@@ -211,6 +211,7 @@ pub const Node = struct {
         assert(node.members.len > 0);
 
         node.reads.deinit(gpa);
+        gpa.free(node.rounds.heard);
         gpa.free(node.rounds.records);
         gpa.free(node.peers);
         gpa.free(node.progress);
@@ -224,6 +225,7 @@ pub const Node = struct {
         node.progress = &.{};
         node.peers = &.{};
         node.rounds.records = &.{};
+        node.rounds.heard = &.{};
         node.effects = &.{};
         node.votes = &.{};
         node.members = &.{};
@@ -240,11 +242,17 @@ pub const Node = struct {
         assert(node.log.count <= node.log.entries.len);
 
         switch (input) {
-            .message => |message| try node.step_message(message),
+            .message => |message| {
+                try node.step_message(message);
+                read_module.ask_if_due(node);
+            },
             .tick => node.step_tick(),
             .propose => |data| try node.step_propose(data),
             .conf_change => |target| try reconfigure.step_conf_change(node, target),
-            .read_index => |ctx| try read_module.register(node, ctx),
+            .read_index => |ctx| {
+                try read_module.register(node, ctx);
+                read_module.ask_if_due(node);
+            },
             .snapshot_saved => |index| {
                 try snapshot_module.saved(node, index);
                 // ADR-009: the driver asserts a save's Effects empty. A due owed now (applied
@@ -483,6 +491,7 @@ pub const Node = struct {
         node.election_elapsed +|= 1;
         assert(node.election_timeout >= node.config.election_ticks);
         if (node.role == .leader) {
+            if (leader_module.is_cut_off(node)) return leader_module.step_down(node);
             const first = node.first_entry_if_due();
             if (reconfigure.leave_if_due(node) or first) commit_module.advance_leader(node);
             return leader_module.tick(node);

@@ -314,7 +314,7 @@ fn minority_then_deposed(which: u32) !void {
     defer rig.deinit(testing.allocator);
     try expect_no_ready(try read(&rig, 1));
     try expect_no_ready(try read(&rig, 2));
-    for (0..30) |_| { // Partitioned: heartbeats go out, nobody answers.
+    for (1..cfg.election_ticks) |_| { // Partitioned: heartbeats go out, nobody answers.
         const effects = try step_checked(&rig, .tick);
         try expect_no_ready(effects);
         try expect_failed(effects, &.{});
@@ -330,6 +330,67 @@ fn minority_then_deposed(which: u32) !void {
     try testing.expectEqual(Role.follower, rig.node.status().role);
     try testing.expectEqual(@as(u32, 0), pending(&rig));
     try testing.expectError(error.ReadIndexNotLeader, rig.node.step(.{ .read_index = 3 }));
+}
+
+/// The voters that `effects` asks, each with an empty request that starts from what it holds.
+fn expect_asked(effects: Effects, peers: []const u64) !void {
+    try testing.expectEqual(@as(u32, @intCast(peers.len)), fixtures.count_effects(effects, .send));
+    for (peers) |peer| {
+        const request = try fixtures.append_to(effects, peer);
+        try testing.expectEqual(@as(usize, 0), request.entries.len);
+    }
+}
+
+test "read: one asks the quorum at once, and those that come meanwhile share the next round" {
+    var rig: Rig = undefined;
+    try rf.leader3(&rig, cfg);
+    defer rig.deinit(testing.allocator);
+    const first = try read(&rig, 1);
+    try expect_asked(first, &.{ 2, 3 });
+    const to_two = try fixtures.append_to(first, 2);
+    const to_three = try fixtures.append_to(first, 3);
+    try expect_asked(try read(&rig, 2), &.{}); // The round for the first is on its way.
+    try expect_asked(try read(&rig, 3), &.{});
+
+    const second = try accept(&rig, to_two); // No tick has passed.
+    try expect_ready(second, &.{1}, 1);
+    try expect_asked(second, &.{ 2, 3 });
+    try expect_asked(try accept(&rig, to_three), &.{}); // Too late, and too old for the others.
+    try testing.expectEqual(@as(u32, 2), pending(&rig));
+    const third = try accept(&rig, try fixtures.append_to(second, 3));
+    try expect_ready(third, &.{ 2, 3 }, 1);
+    try expect_asked(third, &.{});
+}
+
+test "read: a round that is lost is made up for by the next heartbeat" {
+    var rig: Rig = undefined;
+    try rf.leader3(&rig, cfg);
+    defer rig.deinit(testing.allocator);
+    _ = try read(&rig, 1);
+    for (1..cfg.heartbeat_ticks) |_| try expect_asked(try step_checked(&rig, .tick), &.{});
+    const beaten = try step_checked(&rig, .tick);
+    const to_two = try fixtures.append_to(beaten, 2);
+    try expect_asked(try read(&rig, 2), &.{}); // It came after the heartbeat had left.
+    const answered = try accept(&rig, to_two);
+    try expect_ready(answered, &.{1}, 1);
+    try expect_asked(answered, &.{ 2, 3 });
+}
+
+test "read: a leader that hears from no quorum for an election timeout fails its reads" {
+    var rig: Rig = undefined;
+    try rf.leader3(&rig, cfg);
+    defer rig.deinit(testing.allocator);
+    _ = try read(&rig, 1);
+    _ = try read(&rig, 2);
+    var guard: u32 = 0;
+    const effects = while (guard <= cfg.election_ticks) : (guard += 1) {
+        const effects = try step_checked(&rig, .tick);
+        if (rig.node.status().role != .leader) break effects;
+        try expect_failed(effects, &.{});
+    } else return error.TestUnexpectedResult;
+    try expect_failed(effects, &.{ 1, 2 });
+    try expect_no_ready(effects);
+    try testing.expectEqual(@as(u32, 0), pending(&rig));
 }
 
 test "read: a minority leader never confirms, a higher-term append_entries fails every read" {
