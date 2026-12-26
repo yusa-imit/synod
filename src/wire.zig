@@ -6,7 +6,7 @@
 //!      4  version   u16  `Header.protocol_version`
 //!      6  kind      u8   `MessageKind`
 //!      7  reserved  u8   zero
-//!      8  checksum  u64  XXH3 (seed 0) of the bytes 0..8, then of all from 16 on
+//!      8  checksum  u64  XXH64 (seed 0) of the bytes 0..8, then of all from 16 on
 //!     16  term      u64
 //!     24  from      u64
 //!     32  to        u64
@@ -361,7 +361,7 @@ fn decode_snapshot_request(
 /// Of everything in `frame` but the checksum itself.
 fn checksum(frame: []const u8) u64 {
     assert(frame.len > header_size);
-    var hasher = std.hash.XxHash3.init(0);
+    var hasher = std.hash.XxHash64.init(0);
     hasher.update(frame[0..offset_checksum]);
     hasher.update(frame[offset_checksum + 8 ..]);
     return hasher.final();

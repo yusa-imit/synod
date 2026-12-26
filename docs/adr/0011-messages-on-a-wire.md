@@ -16,7 +16,7 @@ The bytes come from a socket, so nothing about them can be assumed.
 ## Decision
 
 **One frame per message** (`src/wire.zig` has the layout): 40 bytes of header, with the length of
-the frame, the protocol version, the kind, an XXH3 checksum over everything else, term, sender and
+the frame, the protocol version, the kind, an XXH64 checksum over everything else, term, sender and
 receiver, and a body with fixed fields for each kind. Integers are little-endian.
 
 - **An own layout and not MessagePack or CBOR**, both of which sigil has. There are eight messages
@@ -38,6 +38,10 @@ configurations go through `Message.validate`, which every node calls on every me
 header stays, because it holds the version. A node refuses versions outside
 `protocol_version_min..protocol_version_current`, so a release that sends a new version comes after
 one that understands it.
+
+**The checksum is XXH64**, the one that strata has in its log. The XXH3 of Zig 0.17.1 and its CRCs
+read 0.45 GB/s on the machine where they were measured, less than a fast network brings, and XXH64
+reads 7 GB/s or more.
 
 **The checksum is against accidents.** It is not a secret, so whoever can write to a node's port can
 speak for any other node. Nodes belong on a network of their own until messages are authenticated.

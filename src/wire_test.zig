@@ -179,9 +179,9 @@ test "wire: the bytes of version 1 stay what they are" {
     try testing.expectEqual(bytes.len, frame.len);
     try testing.expectEqualSlices(u8, bytes[0..8], frame[0..8]);
     try testing.expectEqualSlices(u8, bytes[16..], frame[16..]);
-    // XXH3 is a fixed function, so this holds on every machine.
+    // XXH64 is a fixed function, so this holds on every machine.
     const sum = std.mem.readInt(u64, frame[8..16], .little);
-    try testing.expectEqual(@as(u64, 8017724697975341996), sum);
+    try testing.expectEqual(@as(u64, 7313082749201973400), sum);
 }
 
 test "wire: a changed byte is an error" {
@@ -218,7 +218,7 @@ test "wire: bytes with a good checksum are an error or a message, whatever they 
         }
         if (random.boolean()) len = random.intRangeAtMost(usize, wire.header_size + 1, len + 9);
         std.mem.writeInt(u32, out[0..4], @intCast(len), .little);
-        var hasher = std.hash.XxHash3.init(0);
+        var hasher = std.hash.XxHash64.init(0);
         hasher.update(out[0..8]);
         hasher.update(out[16..len]);
         std.mem.writeInt(u64, out[8..16], hasher.final(), .little);
