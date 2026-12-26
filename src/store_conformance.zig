@@ -1,8 +1,8 @@
 //! synod.store_conformance — one behavioural suite for every `LogStore` implementation.
 //!
 //! Purpose: `conformance(store)` drives a fresh store only through the `LogStore` vtable, so the
-//! in-memory store and the future strata adapter (PRD 6B) are held to the same contract by the
-//! same code (ADR-003's paired-path requirement). Nothing here names a concrete store.
+//! in-memory store and the one on a disk (`synod_strata.DiskLog`) are held to the same contract by
+//! the same code (ADR-003's paired-path requirement). Nothing here names a concrete store.
 //!
 //! Contract of the caller: `store` is fresh (empty log, no hard state, no snapshot) and has room
 //! for at least `entries_min` entries, `data_bytes_min` entry-data bytes and `snapshot_bytes_min`

@@ -42,6 +42,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `synod_strata.DiskLog` keeps votes, log and snapshot on a disk, in the write-ahead log of
+  strata. It is a module of its own: a program that uses it adds the import of strata
+  (`docs/adr/0010-strata-disk-log.md`), and `synod` still depends on nothing.
 - `Driver.conf_change` changes the voters and learners of the cluster (leader only).
 - The simulator changes the members of the cluster (`sim.Options.reconfigure`), reads by ReadIndex
   (`Workload.Reads.index`, `Plant.stale_read`), and can end a run by mending everything and asking

@@ -49,7 +49,7 @@
 ## Phase 6 — Adapters & Integration
 
 - [ ] 6A `adapters/sirocco_transport.zig`
-- [ ] 6B `adapters/strata_logstore.zig`
+- [x] 6B `adapters/disk_log.zig` (`synod_strata.DiskLog`, ADR-010)
 - [ ] 6C zoltraak cluster on synod (PoC)
 - [ ] 6D silica failover on synod (PoC)
 

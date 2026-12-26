@@ -4,6 +4,7 @@
 //! Steps:
 //!   zig build            — build library + CLI
 //!   zig build test       — run all unit tests
+//!   zig build test-strata — run only those of the adapter on strata
 //!   zig build bench      — run benchmarks (ReleaseFast recommended)
 //!   zig build sim        — seed sweep of the simulator (-Dseeds=N, -Dseed=S, -Dplant=NAME)
 //!   zig build docs       — generate API docs into zig-out/docs
@@ -33,6 +34,9 @@ pub fn build(b: *std.Build) void {
 
     // Simulator seed sweep
     add_sim_step(b, mod, target, tests.step);
+
+    // The adapter on strata, a module of its own
+    add_strata_module(b, mod, target, optimize, tests.step);
 
     // Docs
     add_docs_step(b, tests.mod_tests);
@@ -180,6 +184,42 @@ fn add_sim_step(
     const sim_tests = b.addTest(.{ .root_module = sim.root_module });
     const run_sim_tests = b.addRunArtifact(sim_tests);
     test_step.dependOn(&run_sim_tests.step);
+}
+
+/// `synod_strata`: what synod keeps on a disk through strata (`src/adapters/strata.zig`). Whoever
+/// uses it adds the import of strata, so nobody gets one that they did not ask for, or a second
+/// one. Only this repository's own tests take the one in build.zig.zon.
+fn add_strata_module(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    test_step: *std.Build.Step,
+) void {
+    const imports: []const std.Build.Module.Import = &.{.{ .name = "synod", .module = mod }};
+    const root = b.path("src/adapters/strata.zig");
+    _ = b.addModule("synod_strata", .{
+        .root_source_file = root,
+        .target = target,
+        .imports = imports,
+    });
+    if (!b.isRoot()) return;
+    const strata = b.lazyDependency("strata", .{
+        .target = target,
+        .optimize = optimize,
+    }) orelse return; // Fetched by now, and the build starts again.
+    const tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    });
+    tests.root_module.addImport("strata", strata.module("strata"));
+    const strata_step = b.step("test-strata", "Run only the tests of the adapter on strata");
+    strata_step.dependOn(&b.addRunArtifact(tests).step);
+    test_step.dependOn(strata_step);
 }
 
 fn add_docs_step(b: *std.Build, mod_tests: *std.Build.Step.Compile) void {
