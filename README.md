@@ -34,6 +34,7 @@ consensus core.
 | `synod.interfaces` | Transport, LogStore, StateMachine, Clock, Rng vtables. | implemented |
 | `synod.log` | In-memory Raft log with append/truncate/term lookup and invariant validation. | implemented |
 | `synod.raft` | Pure state machine: election (PreVote), replication, commit and apply, snapshots, joint-consensus membership, ReadIndex. | implemented |
+| `synod.wire` | The bytes of a message between two nodes: a frame with a version and a checksum. | implemented |
 | `synod.driver` | Executes Effects against Transport / LogStore / StateMachine. | implemented |
 | `synod.membership` | SWIM gossip protocol: ping, ping-req, suspicion, incarnation numbers. | planned |
 | `synod.detector` | φ-accrual failure detector. | planned |
