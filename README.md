@@ -2,11 +2,11 @@
 
 > The council where nodes reach consensus — Raft, membership, and failure detection for Zig
 
-synod는 I/O를 전혀 하지 않는 순수 상태기계 Raft 코어(선출, 로그 복제, 스냅샷, 조인트 합의 멤버십,
-ReadIndex/리스 읽기)와 SWIM 가십 멤버십, φ-accrual 장애 감지기, 하이브리드 논리 시계를 **목표로**
-설계된 프로젝트다 (`docs/PRD.md` 참고). 네트워크·디스크·시계는 vtable로 주입될 예정이며, 같은
-코어를 결정론적 시뮬레이터로 검증하는 것이 최종 목표다. silica의 복제/failover와 zoltraak의
-cluster/sentinel이 이 위로 이식될 예정이지만, 아래 "Status"에 나오듯 현재는 전부 스캐폴드 단계다.
+synod의 중심은 I/O를 전혀 하지 않는 순수 상태기계 Raft 코어다(선출, 로그 복제, 스냅샷, 조인트 합의
+멤버십, ReadIndex 읽기). 네트워크·디스크·시계는 vtable로 주입하고, 같은 코어를 결정론적 시뮬레이터가
+메시지 유실, 분할, 크래시, 멤버십 변경 속에서 돌려 안전성과 선형화 가능성을 확인한다. silica와
+zoltraak의 복제가 이 위에 놓일 예정이며, 아직 어느 쪽에도 붙지 않았다. SWIM 멤버십, φ-accrual 장애
+감지기, 하이브리드 논리 시계는 계획뿐이다(`docs/PRD.md`).
 
 [![CI](https://github.com/yusa-imit/synod/workflows/CI/badge.svg)](https://github.com/yusa-imit/synod/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -16,14 +16,15 @@ cluster/sentinel이 이 위로 이식될 예정이지만, 아래 "Status"에 나
 
 ## Status
 
-**Phase 3 implemented** — `types`, `interfaces`, `log`, `store`, the Raft node (`raft`: PreVote
-election, log replication, commit and apply), `driver` and the deterministic simulator `sim`
-(virtual clock and network, crash and restart, five safety invariants, a linearizability
-checker, `zig build sim -Dseeds=N`) are real, tested code. Snapshots, joint-consensus
-membership, ReadIndex and lease reads (Phase 4), SWIM `membership`, `detector`, `clock`, and
-`adapters` are still stubs (`error.NotImplemented`). The design in this README and in
-`docs/PRD.md` is the target shape; treat synod as a pre-release consensus core until the
-v0.5.0 tag. `docs/plans/004-*.md` tracks the Phase 3 milestone.
+**Phase 4 implemented.** `types`, `interfaces`, `log`, `store`, the Raft node (`raft`), `driver`
+and the deterministic simulator `sim` are real, tested code: PreVote election, replication, commit
+and apply, snapshots, joint-consensus membership and ReadIndex. CI runs 1000 seeds of the simulator
+for every change (`zig build sim -Dseeds=N`) and checks that it catches faults that are planted.
+`synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk.
+
+Not there yet: a network transport, lease reads, SWIM `membership`, `detector` and `clock`, which
+are stubs (`error.NotImplemented`). No program runs synod in production. Treat it as a pre-release
+consensus core.
 
 ## Modules
 
