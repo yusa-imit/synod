@@ -104,11 +104,9 @@ pub const Driver = struct { // src/driver.zig, the std.Io boundary (ADR-002)
   borrows from it; `truncate` reclaims the suffix. `LogStore.append` copies, `Transport.send`
   encodes, `StateMachine.apply` borrows for the call. `ProposeTooLarge` is data above
   `entry_bytes_max`; `ProposeLogFull`, no byte left, or a quarter of the slots or fewer
-  (ADR-009, "A log that runs full"). A full follower drops an
-  overflowing `AppendRequest` whole (no truncate, no append, no reply; amended by plan 003
-  item 2B-ii): storing a prefix would make the leader resend the tail on every ack and could
-  cut a conflicting suffix for a replacement stored only in part. The round timeout paces the
-  retry.
+  (ADR-009, "A log that runs full"). Of an `AppendRequest` that would overflow, a follower stores
+  and acks the prefix that fits; if nothing does, it truncates nothing and does not reply (else
+  the leader would resend the same tail on every reply), and the round timeout paces the retry.
 - **`init` takes data, not a `LogStore`.** `Conf*` for a configuration over the `Config` caps;
   `RestoreInconsistent` for entries not contiguous from 1, a term above `hard_state.term`, or
   `commit_index` past the log; `RestoreLogFull` past capacity. A restarted node is a follower
@@ -116,7 +114,7 @@ pub const Driver = struct { // src/driver.zig, the std.Io boundary (ADR-002)
   machine. `Driver.init` reads the store into a `gpa` scratch slice freed before return (reads
   do not mutate, so `get` borrows hold). A new leader appends an empty `.normal` entry (§5.4.2).
 - **Persist, sync, send, apply; fail-stop.** The driver runs the persist phase, then one
-  `store.sync()` if it held any effect, then sends, then applies (an `unsynced` flag is
+  `store.sync()` if it held any effect that a peer may rely on, then sends, then applies (an `unsynced` flag is
   asserted clear before each send and apply). Step N+1 never runs before step N's sync, so the
   node counts its own match as `last_index` and every vote or ack is durable before it leaves.
   Any `Fault`, `StoreFull` included, stops the driver: it returns the error and asserts on any
@@ -139,8 +137,10 @@ separate `tick`/`propose` methods (three places to assert the `Effects` lifetime
   reset and both ends of `[t, 2t)`.
 - 2D: sending before `sync` trips the assertion; a `Fault` stops the driver; a restart over
   the same `MemoryStore` re-applies `(0, commit_index]` in order.
-- Memory is fixed at `init`. A commit-only `save_hard_state` costs a sync; plan 004 measures
-  it, and dropping it changes no signature.
+- Memory is fixed at `init`. A commit-only `save_hard_state` costs no sync: it is durable with
+  the next one. A node that loses it in a crash restarts with an older commit index, which Raft
+  allows (it is volatile there), and learns the rest from the leader, or commits it again once
+  it leads.
 - Phase 4 adds snapshot effects (save in persist, restore in apply), `read_ready` (notify),
   conf-change and ReadIndex `Input` variants, `Restore.snapshot`, and a `log.Log` base index:
   breaking for exhaustive switches (MINOR at 0.x, MAJOR once pinned), absorbed by `Driver`.

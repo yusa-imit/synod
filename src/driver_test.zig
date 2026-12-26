@@ -43,12 +43,13 @@ const proposals = 100;
 
 // ---- recording seams ------------------------------------------------------------------------
 
-const Kind = enum { append, truncate, save_hard_state, sync, send, apply };
+/// `save_commit` is a hard state with nothing new but the commit index.
+const Kind = enum { append, truncate, save_hard_state, save_commit, sync, send, apply };
 
 /// Persist = 1, sync = 2, send = 3, apply = 4: ADR-007's "persist, sync, send, apply".
 fn rank(kind: Kind) u8 {
     return switch (kind) {
-        .append, .truncate, .save_hard_state => 1,
+        .append, .truncate, .save_hard_state, .save_commit => 1,
         .sync => 2,
         .send => 3,
         .apply => 4,
@@ -85,18 +86,17 @@ const Trace = struct {
     }
 };
 
-/// One driver call is one step: its calls never go back a phase, there is at most one `sync`,
-/// and a step that persisted anything synced exactly once.
+/// One driver call is one step: its calls never go back a phase, and it syncs exactly once if it
+/// persisted anything that a peer may rely on, else never. A commit index is no such thing.
 fn check_trace(trace: *const Trace) !void {
     var previous: u8 = 0;
     var persists: u32 = 0;
     for (trace.kinds[0..trace.len]) |kind| {
         try testing.expect(rank(kind) >= previous);
         previous = rank(kind);
-        persists += @intFromBool(rank(kind) == 1);
+        persists += @intFromBool(rank(kind) == 1 and kind != .save_commit);
     }
-    try testing.expect(trace.count(.sync) <= 1);
-    if (persists > 0) try testing.expectEqual(@as(u32, 1), trace.count(.sync));
+    try testing.expectEqual(@as(u32, @intFromBool(persists > 0)), trace.count(.sync));
 }
 
 const RecStore = struct {
@@ -129,7 +129,9 @@ const RecStore = struct {
     }
 
     pub fn save_hard_state(self: *RecStore, hs: *const HardState) LogStore.UpdateError!void {
-        self.trace.push(.save_hard_state);
+        const held = self.inner.hard_state;
+        const is_promise = hs.term != held.term or hs.vote != held.vote;
+        self.trace.push(if (is_promise) .save_hard_state else .save_commit);
         if (self.fail_save) return error.StoreIoFailed;
         return self.inner.save_hard_state(hs);
     }
@@ -586,6 +588,29 @@ test "driver: a follower step persists, syncs once, replies, then applies" {
     try testing.expectEqual(want, ack.outcome);
     try testing.expectEqual(@as(u8, 'x'), peer.sm.at(0).data[0]);
     try testing.expectEqual(@as(u64, 1), peer.sm.at(0).index);
+}
+
+test "driver: a commit index alone waits for the next sync, a new term does not" {
+    var net: Net = .{};
+    var peer: Peer = undefined;
+    try peer.create(testing.allocator, 1, &net, 8, null);
+    defer peer.destroy(testing.allocator);
+    try peer.boot(testing.allocator);
+
+    const batch = [_]Entry{fx.entry(1, 1, "x")};
+    try peer.receive(&fx.append_request(2, 1, 0, 0, 0, &batch));
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
+    // The same leader says that it is committed: saved, applied, and nothing to wait for.
+    try peer.receive(&fx.append_request(2, 1, 1, 1, 1, &.{}));
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.save_commit));
+    try testing.expectEqual(@as(u32, 0), peer.trace.count(.sync));
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.apply));
+    try testing.expectEqual(fx.idx(1), peer.store.hard_state.commit_index);
+    // A leader of a newer term: the term has to be durable before the answer leaves.
+    try peer.receive(&fx.append_request(3, 2, 1, 1, 1, &.{}));
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.save_hard_state));
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
+    try testing.expect(peer.trace.first(.sync).? < peer.trace.first(.send).?);
 }
 
 test "driver: a conflict truncates before it appends and both precede the sync and reply" {

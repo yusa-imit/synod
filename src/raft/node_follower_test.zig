@@ -615,7 +615,7 @@ const cfg_bytes4: Config = blk: {
     break :blk c;
 };
 
-test "follower: an append that overflows the entry slots is dropped whole, no truncate either" {
+test "follower: of an append that overflows the entry slots, what fits is taken" {
     var buffer: [2]Entry = undefined;
     const start = log_from(&buffer, &.{ 1, 2 });
     const restore = restore_at(4, 0, start);
@@ -625,17 +625,39 @@ test "follower: an append that overflows the entry slots is dropped whole, no tr
 
     // After cutting at 2 the log would hold 1 + 4 entries in 4 slots.
     const batch = [_]Entry{ entry_of(2, 3), entry_of(3, 3), entry_of(4, 3), entry_of(5, 3) };
+    const effects = try recv(&rig, append_msg(2, 4, 1, 1, 1, &batch));
+    try testing.expectEqual(@as(?u64, 2), try truncate_of(effects));
+    try fixtures.expect_entries_equal(batch[0..3], try appended_of(effects));
+    try expect_accepted(effects, 1, 4, 4);
+    try testing.expectEqual(@as(u32, 8), rig.node.bytes_used);
+    // Now there is no room for any: no answer, or the leader would send them again at once.
+    try expect_dropped(try recv(&rig, append_msg(2, 4, 4, 3, 2, batch[3..])));
+    try testing.expectEqual(@as(usize, 4), rig.node.entries().len);
+}
+
+test "follower: a full log cuts nothing for entries that it has no room for" {
+    var buffer: [2]Entry = undefined;
+    const start = log_from(&buffer, &.{ 1, 2 });
+    const restore = restore_at(4, 0, start);
+    var rig: Rig = undefined;
+    try rig.init(testing.allocator, cfg_bytes4, &restore, 1);
+    defer rig.deinit(testing.allocator);
+
+    // Entry 2 conflicts. Its replacement needs more than the two bytes that the cut frees.
+    const batch = [_]Entry{.{
+        .index = idx(2),
+        .term = term(3),
+        .kind = .normal,
+        .data = "xyz",
+    }};
     try expect_dropped(try recv(&rig, append_msg(2, 4, 1, 1, 1, &batch)));
     try fixtures.expect_entries_equal(start, rig.node.entries());
     try testing.expectEqual(@as(u32, 4), rig.node.bytes_used);
-    // Nothing was cut: a request that fits extends the untouched log.
-    const fits = [_]Entry{entry_of(3, 4)};
-    try expect_accepted(try recv(&rig, append_msg(2, 4, 2, 2, 2, &fits)), 2, 4, 3);
 }
 
 test "follower: an append that does not fit still moves the commit index over what we hold" {
-    var log: [3]Entry = undefined;
-    const restore = restore_at(4, 0, log_from(&log, &.{ 1, 2, 4 }));
+    var log: [4]Entry = undefined;
+    const restore = restore_at(4, 0, log_from(&log, &.{ 1, 2, 4, 4 }));
     var small = cfg_entries4;
     small.snapshot_entries_min = 3;
     small.snapshot_trailing = 2;
@@ -643,23 +665,23 @@ test "follower: an append that does not fit still moves the commit index over wh
     try rig.init(testing.allocator, small, &restore, 1);
     defer rig.deinit(testing.allocator);
 
-    // Entry 3 is ours too; 4 and 5 are new, for one free slot.
+    // Entries 3 and 4 are ours too; 5 is new, and no slot is free.
     const batch = [_]Entry{ entry_of(3, 4), entry_of(4, 4), entry_of(5, 4) };
     var message = append_msg(2, 4, 2, 2, 1, &batch);
     message.append_entries.leader_commit = idx(5);
     const effects = try recv(&rig, message);
-    try testing.expectEqual(idx(3), rig.node.status().commit_index); // Not 4 or 5.
+    try testing.expectEqual(idx(4), rig.node.status().commit_index); // Not 5.
     try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .append));
     try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .send));
     try testing.expectEqual(@as(u32, 1), fixtures.count_effects(effects, .snapshot_due));
 
     // The snapshot makes the room that the same request needs.
-    _ = try rig.node.step(.{ .snapshot_saved = idx(3) });
+    _ = try rig.node.step(.{ .snapshot_saved = idx(4) });
     try expect_accepted(try recv(&rig, message), 1, 4, 5);
     try testing.expectEqual(idx(5), rig.node.status().commit_index);
 }
 
-test "follower: an append that overflows the byte arena is dropped whole" {
+test "follower: of an append that overflows the byte arena, what fits is taken" {
     var buffer: [1]Entry = undefined;
     const start = log_from(&buffer, &.{1});
     const restore = restore_at(4, 0, start);
@@ -667,11 +689,15 @@ test "follower: an append that overflows the byte arena is dropped whole" {
     try rig.init(testing.allocator, cfg_bytes4, &restore, 1);
     defer rig.deinit(testing.allocator);
 
-    const batch = [_]Entry{ entry_of(2, 2), entry_of(3, 2) }; // 2 + 4 bytes in a 4-byte arena.
-    try expect_dropped(try recv(&rig, append_msg(2, 4, 1, 1, 1, &batch)));
-    try fixtures.expect_entries_equal(start, rig.node.entries());
-    const fits = [_]Entry{entry_of(2, 2)};
-    try expect_accepted(try recv(&rig, append_msg(2, 4, 1, 1, 2, &fits)), 2, 4, 2);
+    // 2 + 4 bytes in a 4-byte arena. There is room for some, so the log need not be tight, and
+    // nothing would ever make more: to take none of them would leave this node behind for good.
+    const batch = [_]Entry{ entry_of(2, 2), entry_of(3, 2) };
+    var message = append_msg(2, 4, 1, 1, 1, &batch);
+    message.append_entries.leader_commit = idx(3);
+    const effects = try recv(&rig, message);
+    try fixtures.expect_entries_equal(batch[0..1], try appended_of(effects));
+    try expect_accepted(effects, 1, 4, 2);
+    try testing.expectEqual(idx(2), rig.node.status().commit_index); // Not past what we hold.
 }
 
 test "follower: space freed by the truncate counts, an exact fit is accepted" {

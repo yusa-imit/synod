@@ -13,7 +13,7 @@
 //! to follow a leader that it has never heard of, or it would stay behind for ever. An accepted
 //! claim yields a candidate, restarts the election timer and runs the log check: a mismatch at
 //! `prev` replies `rejected(conflict_at)` (fast backtrack, echoing the round), a match replies
-//! `accepted(prev + entries.len)`.
+//! `accepted` through the last entry of the batch, or the last one that there is room for.
 //!
 //! The walk: entry `i` of the batch is index `prev + 1 + i`. Entries equal to ours (same term at
 //! the same index, so by log matching the same entry) are skipped; a replay or a reordered older
@@ -28,17 +28,13 @@
 //! assertion: the request is dropped, with no mutation and no reply. The leader's round then
 //! times out and probes again.
 //!
-//! Deviation from ADR-007 ("a full follower stores the prefix that fits and acks its true
-//! match"): of a request that would overflow the log slots or the byte arena, after the truncate it
-//! implies, only the commit index is taken, as far as the entries that we hold already go; there is
-//! no truncate, no append and no reply. The commit index has to count: what it lets us apply can
-//! go into a snapshot, which makes the room that the next try needs. No reply, because the leader's
-//! round record (`leader.zig` `step_response`) takes any `prev <= matched <= last_sent` as
-//! progress and, if `next` is still inside its log, resends the rest at once. A full follower
-//! that acked its prefix would therefore be answered with the same unstorable tail on every
-//! response, a loop paced only by the network, and a conflicting suffix could be cut for a
-//! replacement that is then stored only in part. Dropping whole keeps the write atomic and lets
-//! the leader's round timeout pace the retry. ADR-007 is amended to match.
+//! Room: of a request that would overflow the log slots or the byte arena, after the truncate it
+//! implies, the entries that fit are taken and acked, which is progress. If none fits, there is no
+//! truncate, no append and no reply: the leader answers a reply at once, with the same entries
+//! again, and only its round timeout should pace that. The commit index still counts, as far as
+//! the entries that we hold go: what it lets us apply can go into a snapshot, which makes the room
+//! that the next try needs. A log that has room for one entry but not for the batch may not be
+//! tight (`node_init.log_is_tight`), so nothing would ever make more room for the batch.
 //!
 //! Invariants: after any call the log is contiguous from `base + 1`, entry bytes are packed in
 //! index order (`bytes_used` is exact), `commit_index` never decreased and is within the log, and
@@ -169,13 +165,14 @@ fn replicate_from(node: *Node, request: *const AppendRequest) void {
     }
 
     const plan = plan_walk(node, request) orelse return;
-    if (!fits(node, plan, request.entries)) {
-        const held = @backingInt(request.prev_log_index) + plan.first;
-        return commit_module.advance_follower(node, request.leader_commit, held);
+    const rest = request.entries[plan.first..];
+    const fitting = count_fitting(node, plan, rest);
+    const matched = @backingInt(request.prev_log_index) + plan.first + fitting;
+    if (fitting == 0 and rest.len > 0) { // No answer: it would only bring the same entries back.
+        return commit_module.advance_follower(node, request.leader_commit, matched);
     }
     if (plan.keep < node.log.count) cut_log(node, plan.keep);
-    append_rest(node, request.entries[plan.first..]);
-    const matched = @backingInt(request.prev_log_index) + request.entries.len;
+    append_rest(node, rest[0..fitting]);
     commit_module.advance_follower(node, request.leader_commit, matched);
     reply(node, request, .{ .accepted = @fromBackingInt(@intCast(matched)) });
 }
@@ -208,18 +205,19 @@ fn plan_walk(node: *const Node, request: *const AppendRequest) ?Plan {
     return plan;
 }
 
-/// Whether the log, cut to `plan.keep` entries, holds `entries[plan.first..]` in both slots and
-/// arena bytes.
-fn fits(node: *const Node, plan: Plan, entries: []const Entry) bool {
+/// How many of `rest`, the entries from `plan.first` on, the log has room for once it is cut to
+/// `plan.keep` entries, in slots and in arena bytes.
+fn count_fitting(node: *const Node, plan: Plan, rest: []const Entry) usize {
     assert(plan.keep <= node.log.count);
-    assert(plan.first <= entries.len);
-    const slots = @as(u64, plan.keep) + (entries.len - plan.first);
-    if (slots > node.log.entries.len) return false;
-
     const freed = bytes_of(node.log.entries[plan.keep..node.log.count]);
-    const added = bytes_of(entries[plan.first..]);
     assert(freed <= node.bytes_used);
-    return node.bytes_used - freed + added <= node.bytes.len;
+    var bytes_free = node.bytes.len - node.bytes_used + freed;
+    const slots_free = node.log.entries.len - plan.keep;
+    for (rest[0..@min(rest.len, slots_free)], 0..) |item, at| {
+        if (item.data.len > bytes_free) return at;
+        bytes_free -= item.data.len;
+    }
+    return @min(rest.len, slots_free);
 }
 
 fn bytes_of(entries: []const Entry) u64 {
@@ -247,13 +245,13 @@ fn cut_log(node: *Node, keep: u32) void {
 }
 
 /// Copies `rest` onto the log tail and emits one `append` for it, if non-empty. Precondition:
-/// `fits` held for it, so no `LogFull` can occur.
+/// `count_fitting` counted it, so no `LogFull` can occur.
 fn append_rest(node: *Node, rest: []const Entry) void {
     assert(rest.len == 0 or rest[0].index == node.log.last_index().next());
     const before = node.log.count;
     for (rest) |item| {
         node_init.log_append(node, item.term, item.kind, item.data) catch |err| switch (err) {
-            // `fits` counted the slots and bytes of exactly these entries after the cut.
+            // `count_fitting` found the slots and bytes for these entries after the cut.
             error.LogFull => unreachable,
         };
     }
