@@ -120,8 +120,9 @@ bytes is free, or the largest entry would not fit. Then a snapshot is due howeve
 covers, and `snapshot_trailing` entries are kept only if that leaves it no longer tight; a later
 tick drops them if it is tight again. Proposals leave a quarter of the slots free
 (`ProposeLogFull`): a new leader commits nothing before the first entry of its term, not even what
-fills its log. If that entry finds no slot all the same, every tick tries again. A follower whose
-log has no room for a batch drops the batch but takes its commit index, which is what lets it
+fills its log. If that entry finds no slot all the same, every tick tries again. A follower
+takes what fits of a batch: one that has room for an entry but not for the batch need not be tight,
+so nothing would make more. If nothing fits it still takes the commit index, which is what lets it
 snapshot and make room. Without any one of these the seeded simulator finds, or a unit test shows,
 a cluster that stops for good though every node is up.
 
@@ -271,7 +272,7 @@ install, TimeoutNow, single-server change, lease reads (plan 005: out of scope).
   `Driver.Fault` and `Driver.init`'s error set, a fallible `Log.term_at`. `Transport`,
   `LogStore`, `StateMachine`, `Clock`, `Rng` vtables are unchanged.
 - ADR-007 amended: a non-member's message is no longer ignored; a full follower takes the commit
-  index of a batch that it drops; `peers_max + 9` effects; restart at `applied = snapshot.index`;
+  index of a batch, and as many of its entries as fit; `peers_max + 9` effects; restart at `applied = snapshot.index`;
   `Input.message` lives through effect execution; `Progress`, rounds for `peers_max` peers (was
   `2 * voters_max`).
 - `Node.init_bytes_max` adds three member buffers (current, base, scratch), `2 * reads_max`
