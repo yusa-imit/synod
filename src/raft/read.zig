@@ -163,9 +163,9 @@ pub fn emit(node: *Node) void {
 /// Whether the voters that acked a round at or after `round_min`, plus self, are a quorum.
 fn confirmed(node: *const Node, round_min: u64) bool {
     assert(round_min >= 1);
-    assert(node.progress_len < membership.conf_ids_max);
+    assert(node.progress_len < membership.nodes_max);
 
-    var ids: [membership.conf_ids_max]NodeId = undefined;
+    var ids: [membership.nodes_max]NodeId = undefined;
     ids[0] = node.config.id;
     var count: u32 = 1;
     for (node.peers[0..node.progress_len], node.reads.acked[0..node.progress_len]) |peer, round| {

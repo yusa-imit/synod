@@ -101,7 +101,7 @@ pub const Node = struct {
     /// Backing store of the current, base and scratch configurations, one region each.
     members: []NodeId,
     /// Voters (self included) that granted this node's vote in the current campaign; only
-    /// `votes[0..votes_len]` is live and it holds no duplicate. `2 * voters_max` long.
+    /// `votes[0..votes_len]` is live and it holds no duplicate. `2 * voters_max + 1` long.
     votes: []NodeId,
     votes_len: u32,
     /// Effect slots, `peers_max + 9` long; `effects[0..effects_len]` is the last step's output.

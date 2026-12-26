@@ -488,6 +488,46 @@ test "non-voter: a node whose removal is not committed can lead, and steps down 
     try testing.expectEqual(Role.follower, rig.node.status().role);
 }
 
+fn ids_from(first: u64) [16]NodeId {
+    var ids: [16]NodeId = undefined;
+    for (&ids, first..) |*id, value| id.* = node_id(value);
+    return ids;
+}
+
+test "non-voter: a leader outside the largest joint configuration has room for every member" {
+    // Node 1 has not heard that anything is committed: not the change to `two`, and not that to
+    // `three`. As far as it knows it is still a voter, and it has the longest log.
+    const one = ids_from(1);
+    const two = ids_from(17);
+    const three = ids_from(33);
+    const learners = ids_from(49);
+    var bytes: [3]ConfBytes = @splat(.{});
+    const log = [_]Entry{
+        bytes[0].entry(1, 1, .{ .enter_joint = conf_of(&two, &one, &.{}) }),
+        bytes[1].entry(2, 1, .{ .leave_joint = conf_of(&two, &.{}, &.{}) }),
+        bytes[2].entry(3, 1, .{ .enter_joint = conf_of(&three, &two, &learners) }),
+    };
+    var large = cfg;
+    large.voters_max = 16;
+    large.learners_max = 16;
+    large.log_entries_max = 16;
+    large.log_bytes_max = 16 * membership.conf_bytes_max;
+    large.message_limits.entry_bytes_max = membership.conf_bytes_max;
+    const settled = conf_of(&one, &.{}, &.{});
+    const restore = fixtures.restore_with(settled, fixtures.hard_state_of(1, 0, 0), &log);
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, large, &restore, 0);
+    defer rig.deinit(testing.allocator);
+
+    const majorities = [_]u64{ 17, 18, 19, 20, 21, 22, 23, 24, 25 } ++
+        [_]u64{ 33, 34, 35, 36, 37, 38, 39, 40, 41 };
+    const won = try fixtures.elect_checked(&rig, &majorities);
+    try testing.expectEqual(@as(u32, 48), count_effects(won, .send));
+    _ = try fixtures.accept_each(&rig, won, &majorities);
+    try testing.expectEqual(idx(4), rig.node.status().commit_index);
+    try expect_configuration(conf_of(&three, &.{}, &learners), rig.node.configuration_current());
+}
+
 // ---- model ---------------------------------------------------------------------------------
 
 /// The reference log: one slot per entry, holding the configuration its conf entry carries.

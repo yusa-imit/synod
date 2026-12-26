@@ -204,7 +204,8 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
         const entries_min = @as(u32, 8) << @intCast(seed / 2 % 3);
         const trailing = [_]u32{ 0, entries_min / 4, entries_min / 2 };
         options.compact(entries_min, trailing[@intCast(seed / 6 % 3)]);
-        options.settle_ms_max = settle_ms_max;
+        // A node whose store has lost its hard state may refuse to start, and stays down.
+        if (plant != .lose_synced_hard_state) options.settle_ms_max = settle_ms_max;
     }
     if (seed / 2 % 2 == 1) {
         options.reconfigure(1500, 1 + @as(u8, @intCast(seed / 4 % options.nodes_count)));

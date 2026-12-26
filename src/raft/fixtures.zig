@@ -604,7 +604,7 @@ pub fn accept(rig: *Rig, request: AppendRequest) !Effects {
 /// those peers (all captured before the first step); follow-up sends are not answered. Returns
 /// the effects of the last step.
 pub fn accept_each(rig: *Rig, effects: Effects, peers: []const u64) !Effects {
-    var requests: [16]AppendRequest = undefined;
+    var requests: [types.voters_max * 2]AppendRequest = undefined;
     assert(peers.len <= requests.len);
     for (peers, 0..) |peer, i| requests[i] = try append_to(effects, peer);
     var last: Effects = .{ .items = &.{} };
