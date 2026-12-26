@@ -10,9 +10,14 @@ All notable changes to this project are documented in this file. Format follows
 - Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
   build synod. No declaration, wire or on-disk format changed, and seeded simulator runs replay
   exactly as on 0.16.0.
+- The seed sweep (`zig build sim`, in CI and every night) takes and installs snapshots, in nine
+  ways, for seven of eight seeds. It ran with compaction off, so a node that did not restore its
+  snapshot passed. It uses all CPUs (`-Djobs=N`), reports the lowest failing seed whatever their
+  number, and fails if no seed has reached one of the paths it counts.
 
 ### Added
 
+- `sim.Options.compact` turns snapshots on in a simulation.
 - Joint consensus in the node (plan 005 item 8): `Input.conf_change` makes a leader append
   `enter_joint(current, target)`; a configuration takes effect when its entry is appended and
   is rolled back on truncation; once `enter_joint` commits the leader appends `leave_joint`
