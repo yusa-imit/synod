@@ -217,6 +217,26 @@ pub const Driver = struct {
         assert(!driver.stopped);
     }
 
+    /// Starts the change of the cluster to `target` (leader only, voters and learners, settled) and
+    /// executes the effects. It is over when `node.configuration_current()` has no outgoing voters
+    /// and `status().configuration_index` is committed; one is made at a time. Precondition: not
+    /// stopped. A refused change returns its error and changes nothing.
+    pub fn conf_change(
+        driver: *Driver,
+        io: Io,
+        target: *const Configuration,
+    ) (raft.ConfChangeError || Fault)!void {
+        _ = io;
+        assert(!driver.stopped);
+        driver.reads_done_len = 0;
+        const effects = driver.node.step(.{ .conf_change = target }) catch |err| {
+            // A conf-change input cannot produce a message, propose or read error.
+            return @errorCast(err);
+        };
+        try driver.execute(effects);
+        assert(!driver.stopped);
+    }
+
     /// Registers a ReadIndex read (leader only) and executes the effects. The read completes in
     /// a later call, visible through `reads_done` (`ready` or `failed`). Precondition: not
     /// stopped. A refused read returns its error and records nothing.

@@ -111,7 +111,7 @@ pub const config: Config = .{
 /// Slots an `Effects` view can hold: `peers_max + 9` with `peers_max = 2 * voters_max +
 /// learners_max - 1` (ADR-007), derived here from `config`, never read from the node.
 pub fn effects_capacity(node_config: Config) u32 {
-    const peers_max = 2 * node_config.voters_max + node_config.learners_max - 1;
+    const peers_max = 2 * node_config.voters_max + node_config.learners_max;
     return peers_max + 9;
 }
 

@@ -447,13 +447,13 @@ test "simulation: propose returns ProposeNotLeader, ProposeTooLarge and ProposeL
     try testing.expectError(error.ProposeNotLeader, simulation.propose(io, follower, "x"));
     try testing.expectError(error.ProposeTooLarge, simulation.propose(io, leader, "123456789"));
     try testing.expectEqual(@as(u64, 1), @backingInt(simulation.status(leader).?.last_index));
-    for (0..3) |_| try simulation.propose(io, leader, "fill"); // Indexes 2, 3 and 4.
+    for (0..2) |_| try simulation.propose(io, leader, "fill"); // Indexes 2 and 3; one slot stays.
     try testing.expectError(error.ProposeLogFull, simulation.propose(io, leader, "over"));
-    try testing.expectEqual(@as(u64, 4), @backingInt(simulation.status(leader).?.last_index));
+    try testing.expectEqual(@as(u64, 3), @backingInt(simulation.status(leader).?.last_index));
     try testing.expectEqual(events, simulation.stats().events); // A proposal is not an event.
 
     try simulation.run_until(io, 6_000); // Rejections latched nothing.
-    try testing.expectEqual(@as(u64, 4), fx.commit_max(&simulation, 3));
+    try testing.expectEqual(@as(u64, 3), fx.commit_max(&simulation, 3));
     try fx.check_all(&simulation);
 }
 

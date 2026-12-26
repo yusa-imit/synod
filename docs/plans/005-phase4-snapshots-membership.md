@@ -65,12 +65,12 @@ Every code item is one PR with a failing test first; `zig build test`, `zig fmt 
       and steps down if outside C_new; learners never vote. No single-server path (REALM.md).
       *Failing test first:* 3→5 and 5→3 swaps that remove the leader; a second change while
       joint is refused; truncating an uncommitted `enter_joint` restores the old config.
-- [ ] 9. **4C ReadIndex, `src/raft/read.zig`.** `Input.read_index(ctx)`, ctx bounded and
+- [x] 9. **4C ReadIndex, `src/raft/read.zig`.** `Input.read_index(ctx)`, ctx bounded and
       copied; refused until an entry of the leader's term commits (thesis §6.4); `read_ready`
       once a joint-aware quorum acks a later heartbeat `round` and `applied >= index`; pending
       reads capped by `reads_max`, failed typed on step-down. *Failing test first:* a deposed
       minority leader never emits `read_ready`; read `reads_max + 1` is `ReadIndexFull`.
-- [ ] 10. **Sim churn and linearizable reads.** Workload `get`s use ReadIndex, completing at
+- [x] 10. **Sim churn and linearizable reads.** (As built: ADR-009, "Simulator".) Workload `get`s use ReadIndex, completing at
       `read_ready`; a churn event adds a learner, then `enter_joint`/`leave_joint`; election
       safety is judged per configuration. The new variants replace the `else =>` arms in
       `node_fault`/`propose_draw` with exhaustive switches (open since cycle 65). *Failing test

@@ -93,7 +93,8 @@ pub const Driver = struct { ..., // src/driver.zig
 - **Compaction off (amended in item 4).** `snapshot_entries_min == 0` means no due is ever
   emitted, with `snapshot_trailing == 0`. Only a harness whose state machine cannot snapshot
   sets it (the simulator, until plan 005 item 6 removes it); a real node never does.
-- **Effects: `peers_max + 9` slots** (`effects_fixed_count = 9`). Worst step: a deposed
+- **Effects: `peers_max + 9` slots** (`effects_fixed_count = 9`; `peers_max = 2 * voters_max +
+  learners_max`, for a leader is not always in its own configuration, below). Worst step: a deposed
   leader takes a conflicting batch from a higher term: `save_hard_state`, `truncate`,
   `append`, `save_hard_state`, one `send`, `apply`, `read_failed`, two `leader_changed`,
   `snapshot_due` = 10; a leader's steps are smaller. Step end runs `apply_ready`, then
@@ -105,7 +106,7 @@ pub const Driver = struct { ..., // src/driver.zig
   snapshot.index)` (a crash may lose the install's commit save), `applied = snapshot.index`.
 
 **Who snapshots (items 3, 4).** At step end, if no due is pending and `applied - log.base.index
->= snapshot_entries_min`, the node emits `snapshot_due` (`applied`, its term, the configuration
+>= snapshot_entries_min`, or the log is tight and `applied > snapshot_index`, the node emits `snapshot_due` (`applied`, its term, the configuration
 as of `applied`). The driver runs it last: `StateMachine.snapshot` into a fixed writer over a
 buffer of `snapshot_bytes_max` allocated at `init` (`WriteFailed` maps to `SnapshotTooLarge`,
 fail-stop), `save_snapshot`, `sync`, then `step(.{ .snapshot_saved = index })`, whose `Effects`
@@ -113,6 +114,16 @@ it asserts empty. The node records `snapshot_index`, compacts through `max(base,
 snapshot_trailing)` and re-packs bytes. The store keeps nothing at or below `index`; the node
 keeps `snapshot_trailing` entries for slightly lagging peers. `check_invariants` adds
 `log.base <= snapshot_index <= applied` (`InvariantBaseBeyondApplied`).
+
+**A log that runs full (added in item 10).** A log is tight when a quarter or less of its slots or
+bytes is free, or the largest entry would not fit. Then a snapshot is due however few entries it
+covers, and `snapshot_trailing` entries are kept only if that leaves it no longer tight; a later
+tick drops them if it is tight again. Proposals leave a quarter of the slots free
+(`ProposeLogFull`): a new leader commits nothing before the first entry of its term, not even what
+fills its log. If that entry finds no slot all the same, every tick tries again. A follower whose
+log has no room for a batch drops the batch but takes its commit index, which is what lets it
+snapshot and make room. Without any one of these the seeded simulator finds, or a unit test shows,
+a cluster that stops for good though every node is up.
 
 **InstallSnapshot (item 5).** Progress (internal) gains `State.snapshot`, `on_snapshot_sent(p,
 snapshot_index) void` (`next = index + 1`, one in flight) and `on_snapshot_acked(p, match_index)
@@ -168,11 +179,20 @@ learners, who replicate but never count). A truncate dropping `configuration_ind
 Decoding a node-held entry cannot fail (validated on receive or restore): asserted. When
 `enter_joint` commits, the leader appends `leave_joint` (sent with each peer's next send); when
 `leave_joint` commits and it is not in `voters`, it steps down at step end (term kept,
-`leader_changed(.none)`, reads failed). A node not a voter in its own configuration never
-grants a vote or pre-vote, never campaigns, and its grants are never tallied. This holds until
-it sees itself as a voter in its configuration (a new member refuses to vote or pre-vote while
-it is still a learner or has not yet received the entry that adds it). There is no
-single-server path. Internal `pub fn`s: `reconfigure.{on_append, on_truncate, on_compact,
+`leader_changed(.none)`, reads failed).
+
+A node acts on messages whatever its own configuration says of their sender or of itself (thesis
+§4.1; amended in item 10). A node that missed a change does not know the members it brought, and
+only a leader it has never heard of can send it the entries that say so; a new member has to vote
+before it has the entry that adds it, or that entry may never commit. So any leader of our term
+is followed, any up-to-date candidate gets the vote, and only the candidate's configuration
+decides whose grants count (`tally_grant`). A removed node that still asks disturbs nobody: its
+pre-vote is refused by all who hear a leader. A transport that must keep strangers out has to do it
+itself. Who campaigns is still up to the configuration: a voter of the one in force, or of the one
+as of `commit_index` if a later entry drops it (`reconfigure.may_campaign`, thesis §4.2.2). That
+entry need not be committed, and if only the dropped node holds it, nobody else can win: its log is
+the longest. It then leads without counting itself and steps down when the entry commits. There is
+no single-server path. Internal `pub fn`s: `reconfigure.{on_append, on_truncate, on_compact,
 on_commit, step_conf_change}`; `snapshot.{emit_due, saved, compact, step_install,
 step_install_response, send}`; `read.{Storage, register, ack, fail_all, emit,
 check_invariants}`.
@@ -199,9 +219,15 @@ ring of `log_entries_max` `(index, digest)`; unequal digests at one index is
 `Workload.Fault.stale_read = 3` (a get served locally, no ReadIndex), `Workload.read_completed(
 workload, node_index: u8, ctx: u64, value: u64, event_index: u64) InvariantError!void` (`ctx`
 is `op_id`; a failed or refused read is `rejected`). `workload_hooks.ProposeFailure` adds
-`raft.ReadIndexError`. `Faults.churn_percent: u8`: demote a seeded voter to learner or promote
-a learner, one `Driver.conf_change`. `Plant.restore_drops_key = 6`, `stale_read = 7`.
-`Stats` adds `snapshots: u64, installs: u64, conf_changes: u32, reads: u64`.
+`raft.ReadIndexError`. `Plant.restore_drops_key = 6`, `stale_read = 7`. As built:
+`Options.changes` asks a seeded leader for a random set of voters and learners every so often
+(`sim/changes.zig`, one `Driver.conf_change`), all nodes running all the time, from a cluster of
+`voters_first` voters. `Simulation.settle` mends everything after the run and wants a leader and
+every member at its last entry in time, else `NoLeader` or `MemberBehind`: the safety properties
+hold in a cluster that has stopped. `Workload.Reads` chooses between reads through the log and by
+ReadIndex; a failed read stays pending for good. `Stats` adds `snapshots`, `installs`, `changes`.
+A lone voter can append, commit and compact an entry in one step: the checker then takes its
+fingerprint from the node's own apply, which has to come in the same event.
 
 **Sim snapshot sizing.** `S = snapshot_bytes(keys_count)`; `WorkloadInvalid` adds
 `snapshot_bytes_max < S`. Per node: driver buffer, `CrashStore` live, durable and one
@@ -229,8 +255,10 @@ install, TimeoutNow, single-server change, lease reads (plan 005: out of scope).
 - MINOR at 0.x: new `Input`/`Effect` variants, `Config`/`Restore`/`Status` fields,
   `Driver.Fault` and `Driver.init`'s error set, a fallible `Log.term_at`. `Transport`,
   `LogStore`, `StateMachine`, `Clock`, `Rng` vtables are unchanged.
-- ADR-007 amended: `peers_max + 9` effects; restart at `applied = snapshot.index`; `Input.message`
-  lives through effect execution; `Progress`, rounds for `peers_max` peers (was `2 * voters_max`).
+- ADR-007 amended: a non-member's message is no longer ignored; a full follower takes the commit
+  index of a batch that it drops; `peers_max + 9` effects; restart at `applied = snapshot.index`;
+  `Input.message` lives through effect execution; `Progress`, rounds for `peers_max` peers (was
+  `2 * voters_max`).
 - `Node.init_bytes_max` adds three member buffers (current, base, scratch), `2 * reads_max`
   `Read`s and `peers_max` round acks; `Driver.init_bytes_max` adds `snapshot_bytes_max` and
   `reads_max` `ReadDone`s. Nothing allocates after `init`.

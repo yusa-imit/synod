@@ -488,28 +488,27 @@ test "follower: stale-term request is answered with rejected zero at our term, n
     try testing.expectEqual(@as(u32, 3), rig.node.election_elapsed); // Stale contact: no reset.
 }
 
-test "follower: non-member sender gets no reply and no mutation at any term" {
+test "follower: a leader that the configuration does not know is followed like any other" {
     const restore = restore_at(5, 0, &.{});
     var rig: Rig = undefined;
     try rig.init(testing.allocator, cfg, &restore, 1);
     defer rig.deinit(testing.allocator);
 
-    try tick_n(&rig, 2);
-    for ([_]u64{ 4, 5, 6 }) |at_term| {
-        const batch = [_]Entry{entry_of(1, at_term)};
-        const effects = try recv(&rig, append_msg(9, at_term, 0, 0, 1, &batch));
-        try testing.expectEqual(@as(usize, 0), effects.items.len);
-        try testing.expectEqual(@as(usize, 0), rig.node.entries().len);
-        try testing.expectEqual(term(5), rig.node.status().term);
-        try testing.expectEqual(types.NodeId.none, rig.node.status().leader);
-        try testing.expectEqual(@as(u32, 2), rig.node.election_elapsed);
-    }
-    // Nothing was poisoned: the real leader is still accepted at the same round.
-    const own = [_]Entry{entry_of(1, 5)};
-    try expect_accepted(try recv(&rig, append_msg(2, 5, 0, 0, 1, &own)), 1, 5, 1);
+    // A stale term is refused, as from a member.
+    const stale = [_]Entry{entry_of(1, 4)};
+    const refusal = try sole_reply(try recv(&rig, append_msg(9, 4, 0, 0, 1, &stale)), 9, 1, 5);
+    try testing.expect(refusal.outcome == .rejected);
+    try testing.expectEqual(types.NodeId.none, rig.node.status().leader);
+
+    const batch = [_]Entry{entry_of(1, 6)};
+    try expect_accepted_from(try recv(&rig, append_msg(9, 6, 0, 0, 2, &batch)), 9, 2, 6, 1);
+    try testing.expectEqual(node_id(9), rig.node.status().leader);
+    // The first claim of a term stands.
+    const rival = try recv(&rig, append_msg(2, 6, 0, 0, 1, &batch));
+    try testing.expectEqual(@as(usize, 0), rival.items.len);
 }
 
-test "follower: learner cannot claim leadership or append" {
+test "follower: a leader that our configuration calls a learner is followed" {
     const learners = [_]types.NodeId{node_id(4)};
     const cluster: types.Configuration = .{
         .voters = &fixtures.voters,
@@ -522,12 +521,8 @@ test "follower: learner cannot claim leadership or append" {
     defer rig.deinit(testing.allocator);
 
     const batch = [_]Entry{entry_of(1, 5)};
-    const effects = try recv(&rig, append_msg(4, 5, 0, 0, 1, &batch));
-    try testing.expectEqual(@as(usize, 0), effects.items.len);
-    try testing.expectEqual(@as(usize, 0), rig.node.entries().len);
-    try testing.expectEqual(types.NodeId.none, rig.node.status().leader);
-    try expect_accepted(try recv(&rig, append_msg(2, 5, 0, 0, 2, &batch)), 2, 5, 1);
-    try testing.expectEqual(node_id(2), rig.node.status().leader);
+    try expect_accepted_from(try recv(&rig, append_msg(4, 5, 0, 0, 1, &batch)), 4, 1, 5, 1);
+    try testing.expectEqual(node_id(4), rig.node.status().leader);
 }
 
 test "follower: a leader ignores a same-term append from another node" {
@@ -636,6 +631,32 @@ test "follower: an append that overflows the entry slots is dropped whole, no tr
     // Nothing was cut: a request that fits extends the untouched log.
     const fits = [_]Entry{entry_of(3, 4)};
     try expect_accepted(try recv(&rig, append_msg(2, 4, 2, 2, 2, &fits)), 2, 4, 3);
+}
+
+test "follower: an append that does not fit still moves the commit index over what we hold" {
+    var log: [3]Entry = undefined;
+    const restore = restore_at(4, 0, log_from(&log, &.{ 1, 2, 4 }));
+    var small = cfg_entries4;
+    small.snapshot_entries_min = 3;
+    small.snapshot_trailing = 2;
+    var rig: Rig = undefined;
+    try rig.init(testing.allocator, small, &restore, 1);
+    defer rig.deinit(testing.allocator);
+
+    // Entry 3 is ours too; 4 and 5 are new, for one free slot.
+    const batch = [_]Entry{ entry_of(3, 4), entry_of(4, 4), entry_of(5, 4) };
+    var message = append_msg(2, 4, 2, 2, 1, &batch);
+    message.append_entries.leader_commit = idx(5);
+    const effects = try recv(&rig, message);
+    try testing.expectEqual(idx(3), rig.node.status().commit_index); // Not 4 or 5.
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .append));
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .send));
+    try testing.expectEqual(@as(u32, 1), fixtures.count_effects(effects, .snapshot_due));
+
+    // The snapshot makes the room that the same request needs.
+    _ = try rig.node.step(.{ .snapshot_saved = idx(3) });
+    try expect_accepted(try recv(&rig, message), 1, 4, 5);
+    try testing.expectEqual(idx(5), rig.node.status().commit_index);
 }
 
 test "follower: an append that overflows the byte arena is dropped whole" {
@@ -805,7 +826,7 @@ test "follower: a second voter claiming the same term is dropped and the first l
     try fixtures.expect_entries_equal(start, rig.node.entries());
 }
 
-test "follower: a learner adopts a higher term but never claims, replies or touches the log" {
+test "follower: a leader of a higher term that we call a learner takes over from the one we know" {
     const learners = [_]types.NodeId{node_id(4)};
     const cluster: types.Configuration = .{
         .voters = &fixtures.voters,
@@ -819,23 +840,14 @@ test "follower: a learner adopts a higher term but never claims, replies or touc
     try rig.init(testing.allocator, cfg, &restore, 1);
     defer rig.deinit(testing.allocator);
 
-    const batch = [_]Entry{entry_of(2, 6)};
-    // No leader known yet: the bump persists the term and announces nothing.
-    const first = try recv(&rig, append_msg(4, 6, 1, 1, 1, &batch));
-    try testing.expectEqual(@as(usize, 1), first.items.len);
-    try testing.expectEqual(fixtures.hard_state_of(6, 0, 0), first.items[0].save_hard_state);
-    try testing.expectEqual(term(6), rig.node.status().term);
-    try testing.expectEqual(types.NodeId.none, rig.node.status().leader);
-
-    // Leader 2 is known at term 6; a learner at term 7 forgets it, announces none, claims nothing.
     try expect_accepted(try recv(&rig, append_msg(2, 6, 1, 1, 2, &.{})), 2, 6, 1);
-    const second = try recv(&rig, append_msg(4, 7, 1, 1, 3, &batch));
-    try testing.expectEqual(@as(usize, 2), second.items.len);
-    try testing.expectEqual(fixtures.hard_state_of(7, 0, 0), second.items[0].save_hard_state);
-    try testing.expectEqual(types.NodeId.none, second.items[1].leader_changed);
-    try testing.expectEqual(term(7), rig.node.status().term);
-    try testing.expectEqual(types.NodeId.none, rig.node.status().leader);
-    try fixtures.expect_entries_equal(start, rig.node.entries());
+    const batch = [_]Entry{entry_of(2, 7)};
+    const effects = try recv(&rig, append_msg(4, 7, 1, 1, 3, &batch));
+    try expect_accepted_from(effects, 4, 3, 7, 2);
+    // The old leader is forgotten first, then the new one is named.
+    const last = effects.items[effects.items.len - 2 ..];
+    try testing.expectEqual(types.NodeId.none, last[0].leader_changed);
+    try testing.expectEqual(node_id(4), last[1].leader_changed);
 }
 
 test "follower: a higher-term voter replaces the known leader with effects in phase order" {
@@ -895,9 +907,9 @@ test "follower: for every commit_index a conflict at or below it is dropped, abo
     }
 }
 
-test "follower: the worst step fills every effect slot, with the commit saved after the append" {
-    // One voter per set: `peers_max = 1`, the smallest effect array (`peers_max + 9` = 10 slots,
-    // one of them for the `read_failed` of plan 005 item 9, so this step uses 9).
+test "follower: the worst step fits the effect slots, with the commit saved after the append" {
+    // One voter per set: `peers_max = 2`, the smallest effect array (`peers_max + 9` = 11 slots,
+    // one of them for the `read_failed` of plan 005 item 9). This step uses 9.
     var tight = cfg;
     tight.voters_max = 1;
     tight.learners_max = 0;
@@ -922,7 +934,8 @@ test "follower: the worst step fills every effect slot, with the commit saved af
     var message = append_msg(3, 2, 1, 1, 2, &fresh_tail);
     message.append_entries.leader_commit = idx(2);
     const effects = try recv(&rig, message);
-    try testing.expectEqual(@as(usize, fixtures.effects_capacity(tight) - 1), effects.items.len);
+    try testing.expectEqual(@as(usize, 9), effects.items.len);
+    try testing.expectEqual(@as(u32, 11), fixtures.effects_capacity(tight));
     try testing.expectEqual(fixtures.hard_state_of(2, 0, 0), effects.items[0].save_hard_state);
     try testing.expectEqual(idx(2), effects.items[1].truncate);
     try fixtures.expect_entries_equal(&fresh_tail, effects.items[2].append);

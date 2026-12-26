@@ -50,6 +50,7 @@ jobs:
           catches lose_synced_hard_state ElectionSafety
           catches restore_drops_key StateMachineSafety
           catches ack_uncommitted Linearizability
+          catches stale_read Linearizability
 
   cross-compile:
     name: Cross-compile (${{ matrix.target }})

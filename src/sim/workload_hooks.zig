@@ -29,8 +29,8 @@ const Workload = workload_module.Workload;
 
 pub const OptionsError = error{WorkloadInvalid};
 
-/// What `Driver.propose` can return.
-pub const ProposeFailure = raft.ProposeError || Driver.Fault;
+/// What `Driver.propose` and `Driver.read_index` can return.
+pub const ProposeFailure = raft.ProposeError || raft.ReadIndexError || Driver.Fault;
 
 /// How one command event went.
 pub const Outcome = union(enum) {
@@ -47,8 +47,8 @@ pub const Outcome = union(enum) {
 };
 
 /// Refuses workload settings that could never run, before the simulation allocates.
-/// `spec.fault` is the effective fault: the `ack_uncommitted` plant already applied. A lie needs
-/// a client to tell it to, so `ack_uncommitted` without clients is refused too.
+/// `spec.fault` is the effective fault: the plant is already applied. A lie needs a client to
+/// tell it to, so a fault without clients is refused too, and so is a stale read of the log.
 pub fn validate(
     spec: Workload.Options,
     history_ops_max: u32,
@@ -63,8 +63,10 @@ pub fn validate(
 
     if (spec.put_percent > 100) return error.WorkloadInvalid;
 
+    if (spec.fault == .stale_read and spec.reads != .index) return error.WorkloadInvalid;
+
     if (spec.clients_count == 0) {
-        if (spec.fault == .ack_uncommitted) return error.WorkloadInvalid;
+        if (spec.fault != .none) return error.WorkloadInvalid;
 
         return;
     }
@@ -104,6 +106,9 @@ pub fn command_event(
         return .rejected;
     }
     const slot = leaders[@intCast(prng.uint_less_than(leaders_count))];
+    if (command.kind == .get and workload.options.reads == .index) {
+        return read_event(io, workload, &nodes[slot], slot, &command, event_index);
+    }
     const last_index = nodes[slot].driver.node.status().last_index;
     var bytes: [workload_module.command_bytes]u8 = undefined;
     workload_module.encode(&command, &bytes);
@@ -139,6 +144,48 @@ pub fn command_event(
     return .proposed;
 }
 
+/// A get by ReadIndex at `sim_node`, which believes it leads. The caller collects the reads that
+/// are done after every call of the driver, this one too: `reads_collect`.
+fn read_event(
+    io: Io,
+    workload: *Workload,
+    sim_node: *SimNode,
+    slot: u8,
+    command: *const workload_module.Command,
+    event_index: u64,
+) Outcome {
+    const ctx: u64 = command.op_id;
+    if (workload.options.fault == .stale_read) {
+        invoke(workload, command, slot, .zero, event_index);
+        workload.read_completed(slot, ctx, sim_node.kv.value(command.key), event_index);
+        return .proposed;
+    }
+    sim_node.driver.read_index(io, ctx) catch |err| switch (err) {
+        error.ReadIndexNotLeader, error.ReadIndexNotReady, error.ReadIndexFull => {
+            workload.rejected(command);
+            return .rejected;
+        },
+        else => |fault| return .{ .failed = .{ .slot = slot, .err = fault } },
+    };
+    invoke(workload, command, slot, .zero, event_index);
+    return .proposed;
+}
+
+/// Tells `workload` about the reads that the last call of node `slot`'s driver has completed. The
+/// state machine stands at or past the index of each, so the register's value is the answer.
+pub fn reads_collect(workload: *Workload, sim_node: *SimNode, slot: u8, event_index: u64) void {
+    assert(!sim_node.down);
+    for (sim_node.driver.reads_done()) |*done| switch (done.outcome) {
+        .ready => {
+            assert(done.read.index.order(sim_node.driver.node.status().applied_index) != .gt);
+            const key = workload.read_key(slot, done.read.ctx) orelse continue;
+            const value = sim_node.kv.value(key);
+            workload.read_completed(slot, done.read.ctx, value, event_index);
+        },
+        .failed => workload.read_failed(slot, done.read.ctx),
+    };
+}
+
 fn invoke(
     workload: *Workload,
     command: *const workload_module.Command,
@@ -146,8 +193,8 @@ fn invoke(
     log_index: Index,
     event_index: u64,
 ) void {
-    assert(log_index != Index.zero);
     assert(event_index > 0);
+    assert(log_index != Index.zero or command.kind == .get);
     workload.invoked(command, .{
         .node_index = slot,
         .log_index = log_index,

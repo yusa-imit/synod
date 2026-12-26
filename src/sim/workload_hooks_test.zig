@@ -75,6 +75,16 @@ test "validate: a sound workload is accepted, with and without clients" {
     try validate_ok(no_clients);
 }
 
+test "validate: only a read by ReadIndex can be stale" {
+    var spec = spec_ok;
+    spec.fault = .stale_read;
+    try expect_invalid(spec, 128, 1_000, command_bytes);
+    spec.reads = .index;
+    try validate_ok(spec);
+    spec.clients_count = 0;
+    try expect_invalid(spec, 128, 1_000, command_bytes);
+}
+
 test "validate: history_ops_max 0 is refused, 1 is accepted" {
     try expect_invalid(spec_ok, 0, 1_000, command_bytes);
     try workload_hooks.validate(spec_ok, 1, 1_000, command_bytes);

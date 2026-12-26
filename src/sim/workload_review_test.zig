@@ -175,7 +175,7 @@ test "workload: the operation's own entry naming another client is WorkloadInvar
     try testing.expectEqual(@as(?u64, 11), rig.workload.history()[0].complete_event);
 }
 
-test "workload: an apply at or before the invoke event is WorkloadInvariant" {
+test "workload: an apply before the invoke event is WorkloadInvariant, one in it is not" {
     var options = fx.options_default;
     options.clients_count = 1;
     var rig: fx.WorkloadRig = undefined;
@@ -184,12 +184,15 @@ test "workload: an apply at or before the invoke event is WorkloadInvariant" {
     const command = try rig.draw_some();
     rig.workload.invoked(&command, fx.invocation(0, 2, 10));
     const record = fx.record_of(2, command, 1);
-    for ([_]u64{ 0, 9, 10 }) |event| {
+    for ([_]u64{ 0, 9 }) |event| {
         try testing.expectError(error.WorkloadInvariant, rig.workload.applied(0, &record, event));
     }
     try testing.expectEqual(@as(u32, 0), rig.workload.stats().ops_completed);
-    try rig.workload.applied(0, &record, 11); // one event later is the earliest legal apply
+    // A lone voter applies what it proposes at once. The two events must differ, so the operation
+    // ends with the next one, and the client takes a fresh index.
+    try rig.workload.applied(0, &record, 10);
     try testing.expectEqual(@as(?u64, 11), rig.workload.history()[0].complete_event);
+    try testing.expect(rig.workload.slots[0].client_index != command.client_index);
 }
 
 test "simulation: a tampered operation fails the run with WorkloadInvariant and its seed" {

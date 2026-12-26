@@ -21,6 +21,7 @@ pub const invariants = @import("sim/invariants.zig");
 pub const simulation = @import("sim/simulation.zig");
 pub const linearizability = @import("sim/linearizability.zig");
 pub const workload = @import("sim/workload.zig");
+pub const changes = @import("sim/changes.zig");
 pub const Prng = prng.Prng;
 pub const VirtualClock = clock.VirtualClock;
 pub const Network = network.Network;
@@ -81,4 +82,5 @@ test {
     _ = @import("sim/invariants_installed_test.zig");
     _ = @import("sim/invariants_window_test.zig");
     _ = @import("sim/simulation_snapshot_test.zig");
+    _ = @import("sim/simulation_changes_test.zig");
 }

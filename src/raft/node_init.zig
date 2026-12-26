@@ -40,9 +40,10 @@ pub fn assert_config(config: *const Config) void {
     }
 }
 
-/// `peers_max = 2 * voters_max + learners_max - 1`: joint-sized so Phase 4 changes no size.
+/// `peers_max = 2 * voters_max + learners_max`: a leader is not always in its own configuration
+/// (`reconfigure.may_campaign`), so it can have a peer for every place in it.
 pub fn effects_capacity(config: *const Config) u32 {
-    const peers_max = 2 * config.voters_max + config.learners_max - 1;
+    const peers_max = 2 * config.voters_max + config.learners_max;
     assert(peers_max >= 1);
     const result = peers_max + effects_fixed_count;
     assert(result >= peers_max + 3); // The winning step: hard state, append, sends, leader_changed.
@@ -51,9 +52,9 @@ pub fn effects_capacity(config: *const Config) u32 {
 }
 
 /// `Progress` slots, one per peer: every distinct voter of a joint configuration and every
-/// learner, but this node, `2 * voters_max + learners_max - 1`.
+/// learner, `2 * voters_max + learners_max`.
 pub fn progress_capacity(config: *const Config) u32 {
-    const result = 2 * config.voters_max + config.learners_max - 1;
+    const result = 2 * config.voters_max + config.learners_max;
     assert(result >= 1);
     return result;
 }
@@ -93,10 +94,10 @@ pub fn rounds_capacity(config: *const Config) usize {
     return result;
 }
 
-/// Distinct voters over both sets of a joint configuration.
+/// Distinct voters over both sets of a joint configuration, and this node, which need not be one.
 pub fn votes_capacity(config: *const Config) u32 {
-    const result = 2 * config.voters_max;
-    assert(result >= 2);
+    const result = 2 * config.voters_max + 1;
+    assert(result >= 3);
     return result;
 }
 
@@ -223,25 +224,6 @@ pub fn members_copy(members: []NodeId, source: *const Configuration) Configurati
     };
 }
 
-/// Whether `id` votes in either set of the node's configuration; a learner does not.
-pub fn is_voter(node: *const Node, id: NodeId) bool {
-    assert(id != .none);
-    assert(id != node.config.id);
-    const sets = &node.configuration;
-    return election.is_voter(sets.voters, sets.voters_outgoing, id);
-}
-
-/// Whether `id` is in any set of the node's configuration, learners included.
-pub fn is_member(node: *const Node, id: NodeId) bool {
-    assert(id != .none);
-    assert(id != node.config.id);
-    const sets = &node.configuration;
-    for (sets.voters) |voter| if (voter == id) return true;
-    for (sets.voters_outgoing) |voter| if (voter == id) return true;
-    for (sets.learners) |learner| if (learner == id) return true;
-    return false;
-}
-
 /// Copies the restored log into the node's (empty) log and entry-byte arena. Returns
 /// `error.RestoreLogFull` when `Config` leaves too few slots or bytes for it.
 pub fn restore_entries(node: *Node, restore: *const Restore) error{RestoreLogFull}!void {
@@ -254,6 +236,24 @@ pub fn restore_entries(node: *Node, restore: *const Restore) error{RestoreLogFul
         };
     }
     assert(node.log.count == restore.entries.len);
+}
+
+/// Free slots that proposals leave in a log of `config.log_entries_max`: a new leader has to append
+/// an entry of its term before it can commit anything, also what fills the log.
+pub fn slots_reserved(config: *const Config) u32 {
+    const result = config.log_entries_max / 4;
+    assert(result < config.log_entries_max);
+    return result;
+}
+
+/// Whether the log runs out of room: proposals are refused, or an entry of the largest size would
+/// not fit. Then a snapshot is due as soon as there is anything to drop (`snapshot.emit_due`).
+pub fn log_is_tight(node: *const Node) bool {
+    const config = &node.config;
+    assert(node.bytes_used <= node.bytes.len);
+    if (node.log.entries.len - node.log.count <= slots_reserved(config)) return true;
+    const bytes_free = node.bytes.len - node.bytes_used;
+    return bytes_free < config.message_limits.entry_bytes_max or bytes_free < node.bytes.len / 4;
 }
 
 /// Appends an entry at `last_index + 1`, copying `data` into the entry-byte arena. Returns

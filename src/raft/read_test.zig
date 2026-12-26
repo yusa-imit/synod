@@ -69,8 +69,8 @@ test "read: Storage sizes follow reads_max and the progress slots, and start emp
 
         try testing.expectEqual(@as(usize, max), storage.pending.len);
         try testing.expectEqual(@as(usize, 2 * max), storage.out.len);
-        // One ack slot per peer: 2 * voters_max + learners_max - 1 = 7.
-        try testing.expectEqual(@as(usize, 7), storage.acked.len);
+        // One ack slot per place in a configuration: 2 * voters_max + learners_max = 8.
+        try testing.expectEqual(@as(usize, 8), storage.acked.len);
         try testing.expectEqual(@as(u32, 0), storage.len);
     }
 }
@@ -455,7 +455,7 @@ const Run = struct {
         if (roll < 25) return run.finish(try step_checked(rig, .tick));
         if (roll < 45) return run.register();
         if (roll < 60) {
-            if (rig.node.status().last_index.order(idx(7)) == .gt) return false;
+            if (rig.node.status().last_index.order(idx(5)) == .gt) return false; // 2 of 8 stay.
             return run.finish(try step_checked(rig, .{ .propose = "p" }));
         }
         const peer: u64 = 2 + run.random.uintLessThan(u64, 2);

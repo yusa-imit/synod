@@ -374,12 +374,38 @@ test "window: a follower that commits and compacts in one event stays unverifiab
     try expect_latched_only(&checker, .state_machine_safety);
 }
 
-test "window: a leader whose previous window misses a skipped index is unverifiable" {
-    var checker: Checker = undefined;
+/// A leader of term 2 held the window 1..2; a step later it has committed 6 and holds 5..8, so
+/// nobody saw 3 and 4.
+fn with_unseen_entries(checker: *Checker) !void {
     try checker.init(gpa, options);
+    errdefer checker.deinit(gpa);
+    try checker.observe(&.{obs_role(0, .leader, 0, 0, full[0..2])});
+    try checker.observe(&.{obs_role(0, .leader, 6, 4, full[4..8])});
+    try testing.expectEqual(@as(u64, 6), checker.stats().committed_max);
+}
+
+test "window: entries that a leader compacted unseen are chosen as it applies them" {
+    var checker: Checker = undefined;
+    try with_unseen_entries(&checker);
     defer checker.deinit(gpa);
-    try checker.observe(&.{obs_role(0, .leader, 0, 0, full[0..2])}); // Window 1..2 only.
-    // Indexes 3 and 4 were compacted unseen: the previous window does not hold them.
+    for (full[0..6], 1..) |*entry, at| {
+        try checker.applied(0, fx.idx(at), invariants.fingerprint(entry));
+    }
+    try checker.observe(&.{obs(1, 4, 0, full[0..4])});
+    try expect_latched_only_none(&checker);
+    // They are chosen now: another entry at index 3 contradicts them.
+    const forged = [_]Entry{ full[0], full[1], fx.entry(3, 1, "x"), full[3] };
+    try testing.expectError(error.StateMachineSafety, checker.observe(&.{obs(2, 4, 0, &forged)}));
+    try expect_latched_only(&checker, .state_machine_safety);
+}
+
+test "window: an entry that a leader compacted unseen and never applied is a violation" {
+    var checker: Checker = undefined;
+    try with_unseen_entries(&checker);
+    defer checker.deinit(gpa);
+    for (full[0..3], 1..) |*entry, at| { // Not the entry at index 4.
+        try checker.applied(0, fx.idx(at), invariants.fingerprint(entry));
+    }
     try testing.expectError(
         error.StateMachineSafety,
         checker.observe(&.{obs_role(0, .leader, 6, 4, full[4..8])}),

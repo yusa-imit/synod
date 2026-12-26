@@ -5,13 +5,14 @@
 //! `Node` owns the state; this file owns the rules. An accepted append then moves the commit index
 //! to `min(leader_commit, last new entry)` (item 2B-iii, `commit.zig`).
 //!
-//! Rules, in order. A non-member is ignored at any term. A member at a stale term is refused with
-//! `rejected{0, 0}` at our term (the old leader learns the term and steps down); a member at a
-//! higher term makes us a follower of that term (one `save_hard_state`). Only a voter may claim
-//! leadership, and the first claim of a term stands: a leader, or a node that already follows
-//! another leader of this term, drops the request in silence. An accepted claim yields a
-//! candidate, restarts the election timer and runs the log check: a mismatch at `prev` replies
-//! `rejected(conflict_at)` (fast backtrack, echoing the round), a match replies
+//! Rules, in order. A stale term is refused with `rejected{0, 0}` at our term (the old leader
+//! learns the term and steps down); a higher term makes us a follower of that term (one
+//! `save_hard_state`). The first claim of a term stands: a leader, or a node that already follows
+//! another leader of this term, drops the request in silence. Our own configuration is not asked
+//! whether it knows the sender (thesis §4.1): a node that was away during a membership change has
+//! to follow a leader that it has never heard of, or it would stay behind for ever. An accepted
+//! claim yields a candidate, restarts the election timer and runs the log check: a mismatch at
+//! `prev` replies `rejected(conflict_at)` (fast backtrack, echoing the round), a match replies
 //! `accepted(prev + entries.len)`.
 //!
 //! The walk: entry `i` of the batch is index `prev + 1 + i`. Entries equal to ours (same term at
@@ -28,8 +29,10 @@
 //! times out and probes again.
 //!
 //! Deviation from ADR-007 ("a full follower stores the prefix that fits and acks its true
-//! match"): a request that would overflow the log slots or the byte arena, after the truncate it
-//! implies, is dropped whole, with no truncate, no append and no reply. Reason: the leader's
+//! match"): of a request that would overflow the log slots or the byte arena, after the truncate it
+//! implies, only the commit index is taken, as far as the entries that we hold already go; there is
+//! no truncate, no append and no reply. The commit index has to count: what it lets us apply can
+//! go into a snapshot, which makes the room that the next try needs. No reply, because the leader's
 //! round record (`leader.zig` `step_response`) takes any `prev <= matched <= last_sent` as
 //! progress and, if `next` is still inside its log, resends the rest at once. A full follower
 //! that acked its prefix would therefore be answered with the same unstorable tail on every
@@ -46,13 +49,12 @@
 //! check, one `memcpy` per appended entry; `conflict_at` scans at most one term run backwards.
 
 /// Handles one `append_entries` that passed `Message.validate` (entries contiguous from
-/// `prev_log_index + 1`, terms non-decreasing). Preconditions: `effects_len == 0`, `member` is
-/// whether the sender is in the configuration. Postconditions: described in the file header.
-pub fn step_append(node: *Node, request: *const AppendRequest, member: bool) void {
+/// `prev_log_index + 1`, terms non-decreasing). Precondition: `effects_len == 0`.
+/// Postconditions: described in the file header.
+pub fn step_append(node: *Node, request: *const AppendRequest) void {
     const head = &request.header;
     assert(head.from != node.config.id);
     assert(node.effects_len == 0);
-    if (!member) return;
 
     const commit_before = node.commit_index;
     const leader_before = node.leader;
@@ -82,12 +84,13 @@ pub fn step_append(node: *Node, request: *const AppendRequest, member: bool) voi
     }
 }
 
-/// The sender is the leader of our term if it is a voter, we do not lead, and no other leader
-/// was named this term. Then we follow it with a fresh timer. Returns whether the claim stands.
+/// The sender is the leader of our term if we do not lead and no other leader was named this
+/// term. Then we follow it with a fresh timer. Returns whether the claim stands. Our
+/// configuration need not know it: that may be older than the one it was elected in, and only the
+/// leader can send the entries that change it (thesis §4.1).
 pub fn claim_leader(node: *Node, from: NodeId) bool {
     assert(from != node.config.id);
     assert(node.effects_len <= node.effects.len);
-    if (!node_init.is_voter(node, from)) return false;
     if (node.role == .leader) return false;
     if (node.leader != .none and node.leader != from) return false;
 
@@ -166,6 +169,10 @@ fn replicate_from(node: *Node, request: *const AppendRequest) void {
     }
 
     const plan = plan_walk(node, request) orelse return;
+    if (!fits(node, plan, request.entries)) {
+        const held = @backingInt(request.prev_log_index) + plan.first;
+        return commit_module.advance_follower(node, request.leader_commit, held);
+    }
     if (plan.keep < node.log.count) cut_log(node, plan.keep);
     append_rest(node, request.entries[plan.first..]);
     const matched = @backingInt(request.prev_log_index) + request.entries.len;
@@ -174,7 +181,7 @@ fn replicate_from(node: *Node, request: *const AppendRequest) void {
 }
 
 /// Walks the batch against our log. Returns null (drop the request, mutate nothing) when the
-/// first conflict is at or below `commit_index`, or when the result would not fit.
+/// first conflict is at or below `commit_index`. The entries before `Plan.first` are ours too.
 /// Precondition: `prev_log_index <= last_index` and the term there matched.
 fn plan_walk(node: *const Node, request: *const AppendRequest) ?Plan {
     const prev: u64 = @backingInt(request.prev_log_index);
@@ -198,7 +205,6 @@ fn plan_walk(node: *const Node, request: *const AppendRequest) ?Plan {
     }
     assert(plan.first <= request.entries.len);
     assert(base + plan.keep >= @backingInt(node.commit_index));
-    if (!fits(node, plan, request.entries)) return null;
     return plan;
 }
 
