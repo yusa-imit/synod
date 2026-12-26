@@ -640,38 +640,49 @@ test "election: a stale-term request from a member is answered with a refusal at
     }
 }
 
-test "election: a request from a non-member gets no reply and changes no state" {
+test "election: a request counts the same from a node that the configuration does not know" {
     var rig: Rig = undefined;
     try rig.init_fixed(testing.allocator, config, &voted, low);
     defer rig.deinit(testing.allocator);
 
+    // The vote of this term is given already, and the past is refused.
     const before = rig.node.status();
     for ([_]u64{ 3, 2 }) |stale_or_equal| {
-        try expect_quiet(try recv(&rig, fixtures.vote_request_at(9, 1, stale_or_equal, 1, 1)));
+        const reply = try recv(&rig, fixtures.vote_request_at(9, 1, stale_or_equal, 1, 1));
+        try testing.expect(!granted_any(reply));
         try testing.expectEqual(before, rig.node.status());
     }
-    // A higher term from a stranger is not adopted and earns no vote.
     const higher = try recv(&rig, fixtures.vote_request_at(9, 1, 7, 3, 3));
-    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(higher, .save_hard_state));
-    for (higher.items) |effect| switch (effect) {
-        .send => |message| try testing.expect(!(message == .request_vote_response and
-            message.request_vote_response.granted)),
-        else => {},
-    };
-    try testing.expectEqual(before, rig.node.status());
+    try testing.expectEqual(@as(u32, 1), fixtures.count_effects(higher, .save_hard_state));
+    try testing.expect(granted_any(higher));
+    try testing.expectEqual(term(7), rig.node.status().term);
+    try testing.expectEqual(node_id(9), rig.node.status().vote);
 }
 
-test "election: a stranger's message never panics a term-zero node, for every kind" {
-    var rig: Rig = undefined;
-    try rig.init_fixed(testing.allocator, config, &fresh, low);
-    defer rig.deinit(testing.allocator);
+fn granted_any(effects: Effects) bool {
+    for (effects.items) |effect| switch (effect) {
+        .send => |message| if (message == .request_vote_response) {
+            if (message.request_vote_response.granted) return true;
+        },
+        else => {},
+    };
+    return false;
+}
 
-    const before = rig.node.status();
-    try expect_quiet(try recv(&rig, fixtures.vote_request_at(9, 1, 1, 0, 0)));
-    try expect_quiet(try recv(&rig, fixtures.vote_response(9, 1, 5, true)));
-    try expect_quiet(try recv(&rig, fixtures.heartbeat(9, 1, 5)));
-    try testing.expectEqual(before, rig.node.status());
-    try testing.expectEqual(term(0), rig.node.status().term);
+test "election: a term-zero node learns its first term from anybody" {
+    const messages = [_]types.Message{
+        fixtures.vote_request_at(9, 1, 1, 0, 0),
+        fixtures.vote_response(9, 1, 5, true),
+        fixtures.heartbeat(9, 1, 5),
+    };
+    for (messages) |message| {
+        var rig: Rig = undefined;
+        try rig.init_fixed(testing.allocator, config, &fresh, low);
+        defer rig.deinit(testing.allocator);
+        _ = try recv(&rig, message);
+        try testing.expectEqual(message.header().term, rig.node.status().term);
+        try testing.expectEqual(Role.follower, rig.node.status().role);
+    }
 }
 
 test "election: a node at the largest term waits instead of wrapping the term" {
@@ -950,9 +961,9 @@ const Model = struct {
 
     fn pre_response(model: *Model, from: u64, response_term: u64, granted: bool) Expect {
         var want: Expect = .{};
-        if (from == 9 or model.role != .pre_candidate) return want;
+        if (model.role != .pre_candidate) return want;
         if (!granted and response_term > model.term) model.adopt(response_term, &want);
-        if (granted and response_term == model.term + 1) {
+        if (from != 9 and granted and response_term == model.term + 1) {
             model.pre_resp[from] = true;
             var votes: u32 = 1;
             for (model.pre_resp) |counted| votes += @intFromBool(counted);
@@ -964,9 +975,8 @@ const Model = struct {
 
     fn response(model: *Model, from: u64, response_term: u64, granted: bool) Expect {
         var want: Expect = .{};
-        if (from == 9) return want; // a stranger: ignored at every term
         if (response_term > model.term) model.adopt(response_term, &want);
-        if (response_term == model.term and model.role == .candidate) {
+        if (from != 9 and response_term == model.term and model.role == .candidate) {
             model.resp[from] = if (granted) 2 else 1;
             var votes: u32 = 1;
             for (model.resp) |kind| votes += @intFromBool(kind == 2);
@@ -1020,7 +1030,7 @@ fn expect_matches(model: *const Model, rig: *Rig, effects: Effects, want: Expect
     try testing.expectEqual(idx(model.last_index), status.last_index);
 }
 
-/// A voter 2..5, or the stranger 9 one time in twelve.
+/// A voter 2..5, or the stranger 9 one time in twelve: its grants never count, the rest does.
 fn draw_peer(random: std.Random) u64 {
     if (random.uintLessThan(u32, 12) == 0) return 9;
     return random.intRangeAtMost(u64, 2, 5);
@@ -1051,12 +1061,10 @@ fn stream_step(rig: *Rig, model: *Model, random: std.Random) !void {
         try expect_matches(model, rig, try tick(rig), want);
     } else if (roll < 6) {
         const from = draw_peer(random);
-        var request_term = draw_term(random, model);
-        if (from == 9) request_term = @min(request_term, model.term);
+        const request_term = draw_term(random, model);
         const last = draw_position(random, model, request_term);
         const message = fixtures.vote_request_at(from, 1, request_term, last.index, last.term);
-        var want: Expect = .{};
-        if (from != 9) want = model.request(from, request_term, last);
+        const want = model.request(from, request_term, last);
         try expect_matches(model, rig, try recv(rig, message), want);
     } else {
         const from = draw_peer(random);
@@ -1075,11 +1083,10 @@ fn stream_step(rig: *Rig, model: *Model, random: std.Random) !void {
 fn pre_vote_step(rig: *Rig, model: *Model, random: std.Random, request: bool) !void {
     const from = draw_peer(random);
     var message_term = draw_term(random, model);
-    if (from == 9) message_term = @min(message_term, model.term);
     if (request) {
         const last = draw_position(random, model, message_term);
         const message = fixtures.pre_vote_at(from, 1, message_term, last.index, last.term);
-        const want: Expect = if (from == 9) .{} else model.pre_request(message_term, last);
+        const want = model.pre_request(message_term, last);
         return expect_matches(model, rig, try recv(rig, message), want);
     }
     // Mostly the response a pre-candidate waits for: granted, at the would-be term.

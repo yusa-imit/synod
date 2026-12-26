@@ -36,6 +36,7 @@ const raft = @import("../raft.zig");
 const types = @import("../types.zig");
 const clock_module = @import("clock.zig");
 const crash_store_module = @import("crash_store.zig");
+const changes_module = @import("changes.zig");
 const invariants = @import("invariants.zig");
 const network_module = @import("network.zig");
 const prng_module = @import("prng.zig");
@@ -45,6 +46,7 @@ const sim_snapshots = @import("sim_snapshots.zig");
 const workload_hooks = @import("workload_hooks.zig");
 const workload_module = @import("workload.zig");
 
+pub const Changes = changes_module.Changes;
 const Checker = invariants.Checker;
 const CrashStore = crash_store_module.CrashStore;
 const Driver = driver_module.Driver;
@@ -83,6 +85,8 @@ pub const Plant = enum(u8) {
     lose_synced_hard_state = 4,
     ack_uncommitted = 5,
     restore_drops_key = 6,
+    /// Needs `Workload.Reads.index`.
+    stale_read = 7,
 };
 
 /// Seeded fault draws (ADR-008 `Faults`, the crash subset of item 5; item 6 adds the partition
@@ -137,6 +141,10 @@ pub const Options = struct {
     network: Network.Model,
     faults: Faults,
     proposals: Proposals,
+    changes: Changes = .none,
+    /// After the run, everything is mended and the cluster gets so much time at most to agree
+    /// (`Simulation.settle`); 0 to end without it.
+    settle_ms_max: u64 = 0,
     /// The KV workload (plan 004 item 10); `clients_count == 0` is no workload.
     workload: Workload.Options,
     /// Operations the workload may invoke, and the size of the history checker (> 0).
@@ -241,6 +249,21 @@ pub const Options = struct {
             KvStateMachine.snapshot_bytes(options.workload.keys_count);
         assert(sim_snapshots.compaction_on(&options.raft));
     }
+
+    /// Turns membership changes on: one asked for every `[1, interval_ms_max]` ms, in a cluster
+    /// that starts with `voters_first` voters. Makes room for the entries that they are.
+    pub fn reconfigure(options: *Options, interval_ms_max: u32, voters_first: u8) void {
+        assert(interval_ms_max > 0);
+        assert(voters_first >= 1);
+        assert(voters_first <= options.nodes_count);
+        const raft_config = &options.raft;
+        const bytes = changes_module.entry_bytes_max(options.nodes_count);
+        const entry_bytes = @max(raft_config.message_limits.entry_bytes_max, bytes);
+        raft_config.message_limits.entry_bytes_max = entry_bytes;
+        raft_config.log_bytes_max = raft_config.log_entries_max * entry_bytes;
+        raft_config.learners_max = options.nodes_count;
+        options.changes = .{ .interval_ms_max = interval_ms_max, .voters_first = voters_first };
+    }
 };
 
 /// What a run did; two runs of one seed agree on every field, `digest` included.
@@ -264,6 +287,8 @@ pub const Stats = struct {
     /// Snapshots a driver took and saved, and snapshots a follower installed.
     snapshots: u64,
     installs: u64,
+    /// Membership changes that a leader has begun. It begins none before the last one is over.
+    changes: u64,
     workload: Workload.Stats,
     network: Network.Stats,
     /// A hash of the network trace, the event count, the clock, every applied entry's
@@ -282,12 +307,21 @@ pub const LimitError = error{
     CheckInconclusive,
 };
 
+/// `Simulation.settle`: the cluster was whole and yet did not agree in time.
+pub const LivenessError = error{
+    /// No node leads a settled configuration.
+    NoLeader,
+    /// A member of the leader's configuration has not applied all of its log.
+    MemberBehind,
+};
+
 /// Everything a node, its store or its state machine can report through a `Driver`.
 pub const NodeError = raft.InvariantError || raft.InitError || raft.ReceiveError ||
     raft.ProposeError || Network.InvariantError || interfaces.LogStore.WriteError ||
     interfaces.LogStore.ReadError || interfaces.StateMachine.ApplyError ||
     CrashStore.InvariantError || workload_module.KvStateMachine.InvariantError ||
-    Workload.InvariantError || Driver.Fault || Driver.InitError;
+    Workload.InvariantError || Driver.Fault || Driver.InitError || raft.ConfChangeError ||
+    raft.ReadIndexError;
 
 /// `Options` the simulation refuses at `init`, before it allocates anything.
 pub const OptionsError = error{
@@ -300,16 +334,17 @@ pub const OptionsError = error{
     DownDurationInvalid,
 } || workload_hooks.OptionsError;
 
-pub const Error = invariants.Violation || LimitError || NodeError || OptionsError;
+pub const Error = invariants.Violation || LimitError || LivenessError || NodeError ||
+    OptionsError;
 
 /// Where a run stopped; `seed` alone replays it.
 pub const Report = struct { seed: u64, event_index: u64, violation: Error };
 
 /// What the next event is and when it happens. At equal times the order is the declaration
-/// order: `deliver < tick < restart < fault < heal < propose < command`. `slot` is the node of
-/// a `restart`.
+/// order: `deliver < tick < restart < fault < heal < propose < command < change`. `slot` is the
+/// node of a `restart`.
 const Event = struct {
-    kind: enum(u8) { deliver, tick, restart, fault, heal, propose, command },
+    kind: enum(u8) { deliver, tick, restart, fault, heal, propose, command, change },
     time_ms: u64,
     slot: u8,
 };
@@ -345,6 +380,12 @@ pub const Simulation = struct {
     propose_next_ms: u64,
     workload_prng: Prng,
     propose_seq: u8,
+    /// The seeded membership changes (`derive_seed(.faults, 1)`), and when the next one is due.
+    changes_prng: Prng,
+    change_next_ms: u64,
+    changes: u64,
+    /// `settle` has begun: no new faults and no new work.
+    settling: bool,
     /// Snapshots saved and installed, and what the checker was told about each node.
     snapshots: sim_snapshots.Tracker,
 
@@ -435,6 +476,14 @@ pub const Simulation = struct {
             const interval_ms_max: u64 = options.faults.fault_interval_ms_max;
             simulation.fault_next_ms = 1 + simulation.faults_prng.uint_less_than(interval_ms_max);
         }
+        simulation.changes_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 1));
+        simulation.change_next_ms = std.math.maxInt(u64);
+        simulation.changes = 0;
+        simulation.settling = false;
+        if (options.changes.interval_ms_max > 0) {
+            const interval_ms_max: u64 = options.changes.interval_ms_max;
+            simulation.change_next_ms = 1 + simulation.changes_prng.uint_less_than(interval_ms_max);
+        }
         assert(simulation.propose_next_ms > 0);
         assert(simulation.fault_next_ms > 0);
     }
@@ -456,6 +505,7 @@ pub const Simulation = struct {
     fn workload_spec(options: *const Options) Workload.Options {
         var spec = options.workload;
         if (options.plant == .ack_uncommitted) spec.fault = .ack_uncommitted;
+        if (options.plant == .stale_read) spec.fault = .stale_read;
         return spec;
     }
 
@@ -535,6 +585,61 @@ pub const Simulation = struct {
             try simulation.event_step(io, event);
         }
         unreachable; // Proof: `events` grows per pass and the pass fails at `events_max`.
+    }
+
+    /// Mends everything (cuts heal, crashed nodes come back, nothing else is asked for) and runs
+    /// until the cluster agrees: one node leads a settled configuration and every member of it has
+    /// applied the leader's whole log. If that takes more than `duration_ms_max` it is `NoLeader`
+    /// or `MemberBehind`. Messages are still lost as `Options.network` says. Precondition: no
+    /// earlier step latched a violation, and the logs are compacted or have room: a full log
+    /// takes no new leader's first entry.
+    pub fn settle(simulation: *Simulation, io: Io, duration_ms_max: u64) Error!void {
+        assert(duration_ms_max > 0);
+        simulation.failed_allowed();
+        simulation.settling = true;
+        simulation.fault_next_ms = std.math.maxInt(u64);
+        simulation.propose_next_ms = std.math.maxInt(u64);
+        simulation.change_next_ms = std.math.maxInt(u64);
+        simulation.heal_at_ms = std.math.maxInt(u64);
+        simulation.network.heal();
+        simulation.cut_slot = null;
+
+        const step_ms = 10 * @as(u64, simulation.options.tick_ms);
+        const end_ms = simulation.virtual_clock.time_ms + duration_ms_max;
+        for (0..duration_ms_max) |_| {
+            const next_ms = @min(simulation.virtual_clock.time_ms + step_ms, end_ms);
+            try simulation.run_until(io, next_ms);
+            simulation.check_settled() catch |err| {
+                if (next_ms == end_ms) return simulation.latch(err);
+                continue;
+            };
+            return;
+        }
+        unreachable; // Proof: each pass moves the clock by a millisecond or more.
+    }
+
+    /// Whether the cluster agrees, see `settle`.
+    fn check_settled(simulation: *const Simulation) LivenessError!void {
+        const nodes = simulation.nodes[0..simulation.options.nodes_count];
+        const leader = for (nodes) |*sim_node| {
+            if (sim_node.down) continue;
+            const node = &sim_node.driver.node;
+            const node_status = node.status();
+            if (node_status.role != .leader) continue;
+            if (node.configuration.voters_outgoing.len > 0) continue;
+            if (node_status.commit_index != node_status.last_index) continue;
+            break node;
+        } else return error.NoLeader;
+        const last_index = leader.status().last_index;
+        for ([_][]const NodeId{
+            leader.configuration.voters,
+            leader.configuration.learners,
+        }) |members| for (members) |member| {
+            const sim_node = &nodes[@intCast(@backingInt(member) - 1)];
+            if (sim_node.down) return error.MemberBehind;
+            const applied = sim_node.driver.node.status().applied_index;
+            if (applied != last_index) return error.MemberBehind;
+        };
     }
 
     /// A scripted proposal to node `node_index` (ADR-008 amendment: item 10's workload makes
@@ -625,6 +730,7 @@ pub const Simulation = struct {
             .proposed = simulation.proposed,
             .snapshots = simulation.snapshots.saved,
             .installs = simulation.snapshots.installs,
+            .changes = simulation.changes,
             .workload = simulation.workload.stats(),
             .network = simulation.network.stats(),
             .digest = simulation.digest(),
@@ -692,8 +798,12 @@ pub const Simulation = struct {
         if (simulation.propose_next_ms < best.time_ms) {
             best = .{ .kind = .propose, .time_ms = simulation.propose_next_ms, .slot = 0 };
         }
-        if (simulation.workload.next_due_ms()) |due_ms| {
+        const command_ms = if (simulation.settling) null else simulation.workload.next_due_ms();
+        if (command_ms) |due_ms| {
             if (due_ms < best.time_ms) best = .{ .kind = .command, .time_ms = due_ms, .slot = 0 };
+        }
+        if (simulation.change_next_ms < best.time_ms) {
+            best = .{ .kind = .change, .time_ms = simulation.change_next_ms, .slot = 0 };
         }
         assert(best.time_ms >= now_ms);
         return best;
@@ -722,8 +832,9 @@ pub const Simulation = struct {
                 assert(slot < simulation.options.nodes_count);
                 if (simulation.nodes[slot].down) return simulation.network.drop_down();
                 simulation.nodes[slot].driver.receive(io, message) catch |err| {
-                    try simulation.node_fault(io, slot, err);
+                    return simulation.node_fault(io, slot, err);
                 };
+                simulation.reads_collect(slot);
             },
             .tick => {
                 simulation.tick_next_ms += simulation.options.tick_ms;
@@ -731,7 +842,9 @@ pub const Simulation = struct {
                     if (simulation.nodes[slot].down) continue;
                     simulation.nodes[slot].driver.poll(io) catch |err| {
                         try simulation.node_fault(io, @intCast(slot), err);
+                        continue;
                     };
+                    simulation.reads_collect(@intCast(slot));
                 }
             },
             .restart => try simulation.node_restart(io, event.slot),
@@ -743,6 +856,35 @@ pub const Simulation = struct {
             },
             .propose => try simulation.propose_draw(io),
             .command => try simulation.command_draw(io),
+            .change => try simulation.change_draw(io),
+        }
+    }
+
+    /// Hands the reads that the last call of node `slot`'s driver has completed to the workload.
+    /// Every call that may complete one is followed by this before the node applies anything else.
+    fn reads_collect(simulation: *Simulation, slot: u8) void {
+        assert(slot < simulation.options.nodes_count);
+        assert(simulation.events > 0);
+        const sim_node = &simulation.nodes[slot];
+        workload_hooks.reads_collect(&simulation.workload, sim_node, slot, simulation.events);
+    }
+
+    /// One seeded membership change (`changes.zig`); the next one is due `[1, interval_ms_max]` ms
+    /// from now.
+    fn change_draw(simulation: *Simulation, io: Io) Error!void {
+        const interval_ms_max: u64 = simulation.options.changes.interval_ms_max;
+        assert(interval_ms_max > 0);
+        const prng = &simulation.changes_prng;
+        const interval_ms = 1 + prng.uint_less_than(interval_ms_max);
+        simulation.change_next_ms = simulation.virtual_clock.time_ms + interval_ms;
+        const nodes = simulation.nodes[0..simulation.options.nodes_count];
+        switch (changes_module.draw(io, nodes, prng)) {
+            .refused => {},
+            .accepted => simulation.changes += 1,
+            .failed => |failure| return simulation.node_fault(io, failure.slot, failure.err),
+        }
+        for (nodes, 0..) |*sim_node, slot| {
+            if (!sim_node.down) simulation.reads_collect(@intCast(slot));
         }
     }
 
@@ -913,6 +1055,7 @@ pub const Simulation = struct {
             error.ProposeTooLarge => return err,
             else => return simulation.node_fault(io, slot, err),
         };
+        simulation.reads_collect(slot);
         simulation.proposed += 1;
     }
 
@@ -934,7 +1077,11 @@ pub const Simulation = struct {
         );
         switch (outcome) {
             .idle, .rejected => {},
-            .proposed => {}, // Counted by `Workload.Stats`, not by `Stats.proposed`.
+            // Counted by `Workload.Stats`, not by `Stats.proposed`. A lone voter's read is done
+            // by now, and so are reads that waited for this entry.
+            .proposed => for (nodes, 0..) |*sim_node, slot| {
+                if (!sim_node.down) simulation.reads_collect(@intCast(slot));
+            },
             .failed => |failure| try simulation.node_fault(io, failure.slot, failure.err),
         }
     }
@@ -1088,8 +1235,10 @@ pub const Simulation = struct {
         var voters: [nodes_max]NodeId = undefined;
         const count = simulation.options.nodes_count;
         for (voters[0..count], 0..) |*voter, at| voter.* = @fromBackingInt(@intCast(at + 1));
+        const first = simulation.options.changes.voters_first;
+        const voters_count = if (first == 0) count else first;
         const configuration: types.Configuration = .{
-            .voters = voters[0..count],
+            .voters = voters[0..voters_count],
             .voters_outgoing = &.{},
             .learners = &.{},
         };
@@ -1124,6 +1273,7 @@ fn fault_of(plant: Plant) Network.Fault {
         .lose_synced_hard_state => .none,
         .ack_uncommitted => .none,
         .restore_drops_key => .none,
+        .stale_read => .none,
     };
 }
 
@@ -1131,20 +1281,22 @@ fn fault_of(plant: Plant) Network.Fault {
 fn kv_fault_of(plant: Plant) KvStateMachine.Fault {
     return switch (plant) {
         .restore_drops_key => .restore_drops_key,
-        .none, .forge_votes, .flip_data, .lose_synced_hard_state, .ack_uncommitted => .none,
+        .none, .forge_votes, .flip_data, .lose_synced_hard_state => .none,
+        .ack_uncommitted, .stale_read => .none,
     };
 }
 
 /// The store fault a `Plant` stands for; the other plants leave the store honest.
 fn store_fault_of(plant: Plant) CrashStore.Fault {
     return switch (plant) {
-        .none, .forge_votes, .flip_data, .ack_uncommitted, .restore_drops_key => .none,
+        .none, .forge_votes, .flip_data, .ack_uncommitted => .none,
+        .restore_drops_key, .stale_read => .none,
         .lose_synced_hard_state => .lose_synced_hard_state,
     };
 }
 
-/// `init`, `run_until(duration_ms)`, `check` of the five properties and of linearizability,
-/// `deinit`; on an error the `Report` is filled in (and `Stats` is lost).
+/// `init`, `run_until(duration_ms)`, `settle`, `check` of the five properties and of
+/// linearizability, `deinit`; on an error the `Report` is filled in (and `Stats` is lost).
 pub fn run_seed(
     io: Io,
     gpa: Allocator,
@@ -1165,6 +1317,12 @@ pub fn run_seed(
         report.* = simulation.report();
         return err;
     };
+    if (options.settle_ms_max > 0) {
+        simulation.settle(io, options.settle_ms_max) catch |err| {
+            report.* = simulation.report();
+            return err;
+        };
+    }
     const properties = [_]invariants.Property{
         .election_safety,     .leader_append_only,   .log_matching,
         .leader_completeness, .state_machine_safety, .linearizability,

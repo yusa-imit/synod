@@ -231,7 +231,7 @@ test "prevote: a stale term, an equal term, or a stale log is refused at our own
     }
 }
 
-test "prevote: a pre_vote from a non-member or a learner gets no reply" {
+test "prevote: a pre_vote is answered whatever our configuration says of the asker" {
     const learner = [_]NodeId{node_id(4)};
     const cluster: Configuration = .{
         .voters = &fixtures.voters,
@@ -244,10 +244,17 @@ test "prevote: a pre_vote from a non-member or a learner gets no reply" {
     defer rig.deinit(testing.allocator);
 
     const before = rig.node.status();
-    for ([_]u64{ 9, 4 }) |stranger| {
-        try expect_quiet(try recv(&rig, fixtures.pre_vote_at(stranger, 1, 7, 0, 0)));
+    for ([_]u64{ 9, 4 }) |asker| {
+        const reply = try recv(&rig, fixtures.pre_vote_at(asker, 1, 7, 0, 0));
+        try fixtures.expect_pre_vote_reply(reply, asker, 7, true);
     }
     try testing.expectEqual(before, rig.node.status());
+
+    // While we hear a leader, a node that was removed asks in vain.
+    _ = try recv(&rig, fixtures.heartbeat(2, 1, 1));
+    const refused = try recv(&rig, fixtures.pre_vote_at(9, 1, 7, 0, 0));
+    try fixtures.expect_pre_vote_reply(refused, 9, 1, false);
+    try testing.expectEqual(term(1), rig.node.status().term);
 }
 
 test "prevote: granting never consumes the real vote, for one candidate or two" {
@@ -311,7 +318,7 @@ test "prevote: a leader long past election_ticks still refuses a pre_vote" {
     try expect_state(&rig, .leader, 4, 1, 1);
 }
 
-test "prevote: a learner's append_entries does not name a leader" {
+test "prevote: a leader that our configuration calls a learner is followed" {
     const learner = [_]NodeId{node_id(4)};
     const cluster: Configuration = .{
         .voters = &fixtures.voters,
@@ -323,8 +330,8 @@ test "prevote: a learner's append_entries does not name a leader" {
     try init(&rig, &restore, low);
     defer rig.deinit(testing.allocator);
 
-    _ = try recv(&rig, fixtures.heartbeat(4, 1, 1)); // Term rules only.
-    try expect_state(&rig, .follower, 1, 0, 0);
+    _ = try recv(&rig, fixtures.heartbeat(4, 1, 1));
+    try expect_state(&rig, .follower, 1, 0, 4);
 }
 
 test "prevote: a second voter's append_entries cannot replace the leader of a term" {
@@ -387,8 +394,7 @@ test "prevote: a mis-termed grant, a stale refusal, a stranger or a wrong role i
         .{ .from = 2, .term = 5, .granted = true }, // too far ahead to be our round
         .{ .from = 2, .term = 3, .granted = false }, // refusal at our term
         .{ .from = 2, .term = 2, .granted = false }, // refusal from the past
-        .{ .from = 9, .term = 4, .granted = true }, // non-member
-        .{ .from = 9, .term = 8, .granted = false }, // non-member, higher term: no adoption
+        .{ .from = 9, .term = 4, .granted = true }, // not a voter: its grant does not count
     };
     var rig: Rig = undefined;
     try init(&rig, &logged, low);

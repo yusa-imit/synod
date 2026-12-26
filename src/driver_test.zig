@@ -504,7 +504,7 @@ fn data_value(record: Applied) u32 {
 
 test "driver: three drivers elect one leader and apply the same 100 entries in order" {
     var cluster: Cluster = undefined;
-    try cluster.init(testing.allocator, 128);
+    try cluster.init(testing.allocator, 144);
     defer cluster.deinit(testing.allocator);
 
     const leader = try cluster.elect();
@@ -725,7 +725,7 @@ test "driver: a failing apply is returned and stops the driver after the durable
 
 test "driver: a restart over the same store re-applies the whole committed log in order" {
     var cluster: Cluster = undefined;
-    try cluster.init(testing.allocator, 128);
+    try cluster.init(testing.allocator, 144);
     defer cluster.deinit(testing.allocator);
     const leader = try cluster.elect();
     var buffer: [4]u8 = undefined;
@@ -927,13 +927,13 @@ test "driver: a leader refuses oversized and over-capacity proposals without wri
     try testing.expectError(error.ProposeTooLarge, leader.driver.propose(testing.io, &big));
     try expect_leader_untouched(leader, before);
 
-    const room: u32 = 8 - @as(u32, @intCast(@backingInt(before.last_index)));
-    for (0..room) |_| try leader.propose("abcd"); // Fills every slot.
+    const room: u32 = 6 - @as(u32, @intCast(@backingInt(before.last_index)));
+    for (0..room) |_| try leader.propose("abcd"); // Two of the eight slots stay free.
     const full = leader.status();
     leader.trace.len = 0;
     try testing.expectError(error.ProposeLogFull, leader.driver.propose(testing.io, "abcd"));
     try expect_leader_untouched(leader, full);
-    try testing.expectEqual(@as(u64, 8), @backingInt(full.last_index));
+    try testing.expectEqual(@as(u64, 6), @backingInt(full.last_index));
 }
 
 fn expect_leader_untouched(leader: *Peer, before: raft.Status) !void {
@@ -1027,7 +1027,7 @@ fn chaos(cluster: *Cluster, seed: u64) !void {
 test "driver: seeded runs with dropped messages keep every applied log gapless and agreed" {
     for (0..seeds_count) |seed| {
         var cluster: Cluster = undefined;
-        try cluster.init(testing.allocator, 128);
+        try cluster.init(testing.allocator, 144);
         defer cluster.deinit(testing.allocator);
         try chaos(&cluster, seed);
     }

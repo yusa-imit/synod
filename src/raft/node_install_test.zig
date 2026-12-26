@@ -528,15 +528,16 @@ test "install follower: the term rules run first even when the snapshot is at or
     try testing.expectEqual(idx(3), rig.node.status().commit_index);
 }
 
-test "install follower: a sender outside the configuration is ignored at any term" {
+test "install follower: the snapshot of a leader that the configuration does not know counts" {
     var rig: Rig = undefined;
     try holding(&rig);
     defer rig.deinit(testing.allocator);
-    const before = rig.node.status();
 
     const effects = try recv(&rig, install(9, 5, 9, 5, "state"));
-    try testing.expectEqual(@as(usize, 0), effects.items.len);
-    try testing.expectEqual(before, rig.node.status());
+    try testing.expectEqual(idx(9), try reply_match(effects, 9, 5));
+    const status = rig.node.status();
+    try testing.expectEqual(fixtures.node_id(9), status.leader);
+    try testing.expectEqual(idx(9), status.commit_index);
 }
 
 test "install follower: oversize data is MessageTooLarge and the boundary size installs" {

@@ -5,7 +5,7 @@
 //! Scope (plan 003 items 2A-i to 2A-iii, 2B-i to 2B-iii): skeleton, election, PreVote, the leader
 //! send and response sides, follower log matching, commit and apply. A node restores from
 //! `Restore`, validates and routes every received message, applies the term rules (a higher term
-//! from a known member makes a follower and persists once; a stale term is dropped), counts ticks,
+//! makes a follower and persists once; a stale term is dropped), counts ticks,
 //! and rejects proposals unless it leads. An election timeout first runs a PreVote round (§9.6): a
 //! pre-candidate keeps its term and vote, sends `pre_vote` at `term + 1` and campaigns on a quorum
 //! of grants; a voter grants without adopting a term, persisting or resetting its timer. A lone
@@ -101,7 +101,7 @@ pub const Node = struct {
     /// Backing store of the current, base and scratch configurations, one region each.
     members: []NodeId,
     /// Voters (self included) that granted this node's vote in the current campaign; only
-    /// `votes[0..votes_len]` is live and it holds no duplicate. `2 * voters_max` long.
+    /// `votes[0..votes_len]` is live and it holds no duplicate. `2 * voters_max + 1` long.
     votes: []NodeId,
     votes_len: u32,
     /// Effect slots, `peers_max + 9` long; `effects[0..effects_len]` is the last step's output.
@@ -319,25 +319,24 @@ pub const Node = struct {
             try reconfigure.receive_check(&node.config, message.append_entries.entries);
         }
         node.effects_len = 0;
-        const member = node_init.is_member(node, head.from);
         switch (message.*) {
-            .request_vote => |*request| node.step_request_vote(request, member),
-            .request_vote_response => |*reply| node.step_vote_response(reply, member),
+            .request_vote => |*request| node.step_request_vote(request),
+            .request_vote_response => |*reply| node.step_vote_response(reply),
             // PreVote (thesis §9.6) never adopts a term on the strength of a would-be term.
-            .pre_vote => |*request| node.step_pre_vote(request, member),
-            .pre_vote_response => |*reply| node.step_pre_vote_response(reply, member),
+            .pre_vote => |*request| node.step_pre_vote(request),
+            .pre_vote_response => |*reply| node.step_pre_vote_response(reply),
             // The term rules, the leader claim and the log matching (`follower.zig`).
-            .append_entries => |*request| follower_module.step_append(node, request, member),
+            .append_entries => |*request| follower_module.step_append(node, request),
             .append_entries_response => |*reply| {
-                node.step_term_only(head, member); // A higher term deposes the leader first.
+                node.step_term_only(head); // A higher term deposes the leader first.
                 if (node.role == .leader and head.term == node.term) {
                     leader_module.step_response(node, reply);
                 }
             },
             // InstallSnapshot (`snapshot.zig`, plan 005 item 5).
-            .install_snapshot => |*request| try snapshot_module.step_install(node, request, member),
+            .install_snapshot => |*request| try snapshot_module.step_install(node, request),
             .install_snapshot_response => |*reply| {
-                node.step_term_only(head, member);
+                node.step_term_only(head);
                 if (node.role == .leader and head.term == node.term) {
                     leader_module.step_snapshot_response(node, reply);
                 }
@@ -346,33 +345,34 @@ pub const Node = struct {
         assert(node.effects_len <= node.effects.len);
     }
 
-    /// The term rules alone: a stale or current-term message is dropped here, and a higher term
-    /// counts only from a member of the configuration.
-    fn step_term_only(node: *Node, head: *const Header, member: bool) void {
+    /// The term rules alone: a stale or current-term message is dropped here, a higher term is
+    /// adopted.
+    fn step_term_only(node: *Node, head: *const Header) void {
         assert(head.from != node.config.id);
         assert(node.effects_len == 0);
         switch (head.term.order(node.term)) {
             .lt, .eq => {},
-            .gt => if (member) node.become_follower(head.term),
+            .gt => node.become_follower(head.term),
         }
         assert(node.effects_len <= node.effects.len);
     }
 
-    /// Thesis §3.4 / §5.4.1. A non-member earns nothing, at any term. A member at a stale term
-    /// is refused at our term. Otherwise a higher term is adopted without emitting, the grant is
-    /// decided, and the term and vote leave in one `save_hard_state` ahead of the reply.
-    fn step_request_vote(node: *Node, request: *const VoteRequest, member: bool) void {
+    /// Thesis §3.4 / §5.4.1. A stale term is refused at our term. Otherwise a higher term is
+    /// adopted without emitting, the grant is decided, and the term and vote leave in one
+    /// `save_hard_state` ahead of the reply. Our configuration has no say in it (§4.1): it may be
+    /// older than the one that makes the candidate and this node voters, and only the candidate's
+    /// decides whose grants count.
+    fn step_request_vote(node: *Node, request: *const VoteRequest) void {
         const head = &request.header;
         assert(head.from != node.config.id);
         assert(node.effects_len == 0);
-        if (!member) return;
         if (head.term.order(node.term) == .lt) return node.send_vote_response(head.from, false);
 
         const bumped = head.term.order(node.term) == .gt;
         const leader_before = if (bumped) node.term_adopt(head.term) else NodeId.none;
         const last = node.log.last_index();
         const free = node.vote == .none or node.vote == head.from;
-        const grant = free and reconfigure.self_is_voter(node) and election.log_up_to_date(
+        const grant = free and election.log_up_to_date(
             last,
             node.log.last_term(),
             request.last_log_index,
@@ -388,13 +388,12 @@ pub const Node = struct {
         assert(node.role != .leader or head.term == node.term);
     }
 
-    /// Thesis §3.4. A non-member is ignored at any term; a higher term steps down; a stale one
-    /// is dropped; a current-term grant to a candidate is tallied.
-    fn step_vote_response(node: *Node, reply: *const VoteResponse, member: bool) void {
+    /// Thesis §3.4. A higher term steps down; a stale one is dropped; a current-term grant to a
+    /// candidate is tallied if it is of a voter.
+    fn step_vote_response(node: *Node, reply: *const VoteResponse) void {
         const head = &reply.header;
         assert(head.from != node.config.id);
         assert(node.effects_len == 0);
-        if (!member) return;
 
         switch (head.term.order(node.term)) {
             .lt => {},
@@ -406,13 +405,12 @@ pub const Node = struct {
 
     /// Thesis §9.6. Never adopts a term, persists, votes or resets the timer. Grants a would-be
     /// term above ours to an up-to-date asker, unless we lead or heard from a leader within the
-    /// election timeout. A refusal carries our term. A non-member or learner earns nothing.
-    fn step_pre_vote(node: *Node, request: *const VoteRequest, member: bool) void {
+    /// election timeout, so a removed node that still asks disturbs nobody. A refusal carries our
+    /// term. As for a vote, our configuration has no say in it.
+    fn step_pre_vote(node: *Node, request: *const VoteRequest) void {
         const head = &request.header;
         assert(head.from != node.config.id);
         assert(node.effects_len == 0);
-        if (!member or !node_init.is_voter(node, head.from)) return;
-        if (!reconfigure.self_is_voter(node)) return; // A learner or outsider never answers.
 
         const last = node.log.last_index();
         const heard = node.role == .leader or
@@ -441,11 +439,11 @@ pub const Node = struct {
 
     /// Thesis §9.6. Only a pre-candidate listens. A grant for exactly our next term is tallied;
     /// a refusal from a higher term steps down; anything else is ignored.
-    fn step_pre_vote_response(node: *Node, reply: *const VoteResponse, member: bool) void {
+    fn step_pre_vote_response(node: *Node, reply: *const VoteResponse) void {
         const head = &reply.header;
         assert(head.from != node.config.id);
         assert(node.effects_len == 0);
-        if (!member or node.role != .pre_candidate) return;
+        if (node.role != .pre_candidate) return;
 
         const next = election.term_next(node.term); // A pre-candidate's term is below the max.
         if (reply.granted) {
@@ -481,26 +479,21 @@ pub const Node = struct {
 
     fn step_tick(node: *Node) void {
         node.effects_len = 0;
+        snapshot_module.drop_tail_if_tight(node); // First: effects borrow what it moves.
         node.election_elapsed +|= 1;
         assert(node.election_timeout >= node.config.election_ticks);
         if (node.role == .leader) {
-            if (reconfigure.leave_if_due(node)) commit_module.advance_leader(node);
+            const first = node.first_entry_if_due();
+            if (reconfigure.leave_if_due(node) or first) commit_module.advance_leader(node);
             return leader_module.tick(node);
         }
         if (node.election_elapsed < node.election_timeout) return;
-        const configuration = &node.configuration;
-        const voter = election.is_voter(
-            configuration.voters,
-            configuration.voters_outgoing,
-            node.config.id,
-        );
         // A node already at the largest term cannot go higher: it waits (a leader or a
         // vote can only come from a peer), rather than wrapping the term.
         const term_exhausted = @backingInt(node.term) == std.math.maxInt(u64);
-        // A learner or a node outside the configuration waits; it never campaigns.
-        if (!voter or term_exhausted) return;
+        if (term_exhausted or !reconfigure.may_campaign(node)) return;
         // A candidate whose timer expires campaigns again; a lone voter needs no pre-vote.
-        const lone = membership.quorum_reached(configuration, &.{node.config.id});
+        const lone = membership.quorum_reached(&node.configuration, &.{node.config.id});
         if (node.role == .candidate or lone) return node.campaign();
         node.start_pre_vote();
         assert(node.effects_len <= node.effects.len);
@@ -607,25 +600,31 @@ pub const Node = struct {
         };
     }
 
-    /// Wins the election: leader at the current term, an empty `.normal` entry appended (§5.4.2),
-    /// then `leader_changed(self)`. If the log has no free slot the entry is skipped and the node
-    /// still leads: it cannot commit earlier terms until a proposal fits, and the driver sees
-    /// the missing `append` as it sees any full log. The leader then starts its send side.
+    /// Leader only: appends the empty `.normal` entry of its term (§5.4.2) if there is none yet.
+    /// Returns whether it did. With a full log it stays due and every tick tries again: proposals
+    /// leave slots for it (`slots_reserved`), and a snapshot makes more.
+    fn first_entry_if_due(node: *Node) bool {
+        assert(node.role == .leader);
+        if (node.log.last_term() == node.term) return false; // Only a leader appends at its term.
+        const count_before = node.log.count;
+        node_init.log_append(node, node.term, .normal, "") catch |err| switch (err) {
+            error.LogFull => return false,
+        };
+        node.emit(.{ .append = node.log.entries[count_before..node.log.count] });
+        assert(node.log.last_term() == node.term);
+        return true;
+    }
+
+    /// Wins the election: leader at the current term, its first entry appended unless the log is
+    /// full, then `leader_changed(self)`. The leader then starts its send side.
     fn become_leader(node: *Node) void {
         assert(node.role == .candidate);
         assert(node.vote == node.config.id);
 
         node.role = .leader;
         node.leader = node.config.id;
-        const count_before = node.log.count;
         const last_before = node.log.last_index();
-        node_init.log_append(node, node.term, .normal, "") catch |err| switch (err) {
-            error.LogFull => {},
-        };
-        const count_after = node.log.count;
-        if (count_after > count_before) {
-            node.emit(.{ .append = node.log.entries[count_before..count_after] });
-        }
+        _ = node.first_entry_if_due();
         leader_module.start(node, last_before);
         // A lone voter commits its own entry at once (a no-op with voter peers), ahead of every
         // send, so no send precedes the `save_hard_state` it may emit.
@@ -645,6 +644,8 @@ pub const Node = struct {
         if (node.role != .leader) return error.ProposeNotLeader;
         assert(node.leader == node.config.id);
         if (data.len > node.config.message_limits.entry_bytes_max) return error.ProposeTooLarge;
+        const slots_free = node.log.entries.len - node.log.count;
+        if (slots_free <= node_init.slots_reserved(&node.config)) return error.ProposeLogFull;
 
         node_init.log_append(node, node.term, .normal, data) catch |err| switch (err) {
             error.LogFull => return error.ProposeLogFull,

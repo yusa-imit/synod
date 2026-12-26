@@ -3,22 +3,24 @@
 //! `snapshot_pending`, the log); this file owns the rules.
 //!
 //! Due (`emit_due`): at the end of every step, if no due is pending and `applied_index -
-//! log.base.index >= snapshot_entries_min`, the node emits one `snapshot_due` naming `applied`,
-//! the term of that entry and its configuration, last in the step's effects (snapshot phase).
-//! At most one is pending: the next waits for `Input.snapshot_saved`.
+//! log.base.index >= snapshot_entries_min`, or anything above the last snapshot is applied and the
+//! log runs out of slots or bytes (`node_init.log_is_tight`), the node emits one `snapshot_due`
+//! naming `applied`, the term of that entry and its configuration, last in the step's effects
+//! (snapshot phase). At most one is pending: the next waits for `Input.snapshot_saved`.
 //!
 //! Saved (`saved`): the driver saved and synced the snapshot at the pending index. The node
-//! records `snapshot_index`, compacts the log through `max(base, index -| snapshot_trailing)`
-//! and re-packs the entry-byte arena once so the live entries start at offset zero again. It
-//! emits nothing, and `Node.step` skips `emit_due` for that step (the driver asserts the
-//! `Effects` of a save empty, ADR-009), so a due owed by then waits for the next step. Any other
-//! index, or none pending, is `SnapshotUnexpected` with no mutation.
+//! records `snapshot_index`, compacts the log through `max(base, index -| snapshot_trailing)` and
+//! re-packs the entry-byte arena so the live entries start at offset zero again. The tail that it
+//! keeps goes too, then or at a later tick, if the log is tight (`drop_tail_if_tight`). It emits
+//! nothing, and `Node.step` skips `emit_due` for that step (the driver asserts the `Effects` of a
+//! save empty, ADR-009), so a due owed by then waits for the next step. Any other index, or none
+//! pending, is `SnapshotUnexpected` with no mutation.
 //!
 //! Install (`step_install`, plan 005 item 5, ADR-009 "InstallSnapshot"): the follower side of an
 //! `install_snapshot`. Order: a configuration over the `Config` caps is a `Conf*` error before
-//! any change; a non-member is ignored; a stale term is refused with `match_index = 0`; a higher
-//! term is adopted and the sender claims leadership as for `append_entries`. A snapshot at or
-//! below `commit_index` is acked and changes nothing. Else the node copies the configuration,
+//! any change; a stale term is refused with `match_index = 0`; a higher term is adopted and the
+//! sender claims leadership as for `append_entries`. A snapshot at or below `commit_index` is
+//! acked and changes nothing. Else the node copies the configuration,
 //! emits `save_snapshot`, moves `snapshot_index`, `applied_index` and `commit_index` to the
 //! snapshot, keeps the log suffix above it iff the log holds `(index, term)` (else `reset`s the
 //! log to the snapshot), then one `save_hard_state`, the reply, and `restore(index)`. A pending
@@ -42,13 +44,14 @@ pub fn emit_due(node: *Node) void {
     if (node.snapshot_pending != .zero) return;
     if (node.config.snapshot_entries_min == 0) return; // Compaction off (see `Config`).
 
-    const base = @backingInt(node.log.base.index);
-    const applied = @backingInt(node.applied_index);
-    if (applied -| base < node.config.snapshot_entries_min) return;
+    // Entries at or below the last snapshot are its tail (`drop_tail_if_tight`).
+    if (node.applied_index.order(node.snapshot_index) != .gt) return;
+    const above_base = @backingInt(node.applied_index) - @backingInt(node.log.base.index);
+    const enough = above_base >= node.config.snapshot_entries_min;
+    if (!enough and !node_init.log_is_tight(node)) return;
 
-    assert(applied > base); // `snapshot_entries_min >= 1`.
     const entry_term = node.log.term_at(node.applied_index) catch |err| switch (err) {
-        // `base < applied` (asserted above), so the index is not below the base.
+        // `base <= snapshot_index < applied`, so the index is not below the base.
         error.LogCompacted => unreachable,
     };
     node.snapshot_pending = node.applied_index;
@@ -58,6 +61,17 @@ pub fn emit_due(node: *Node) void {
     } });
     assert(node.effects[node.effects_len - 1].phase() == .snapshot);
     assert(node.snapshot_pending == node.applied_index);
+}
+
+/// Drops the entries kept at or below the last snapshot if the log is tight: room for new ones
+/// counts for more than sparing a slow peer a snapshot. Called at the start of a tick, for the
+/// effects of a step borrow entries that this moves.
+pub fn drop_tail_if_tight(node: *Node) void {
+    assert(node.effects_len == 0);
+    if (node.log.base.index == node.snapshot_index) return;
+    if (!node_init.log_is_tight(node)) return;
+    compact(node, node.snapshot_index);
+    assert(node.log.base.index == node.snapshot_index);
 }
 
 /// Handles `Input.snapshot_saved(index)`: `index` must be the pending due. Emits nothing.
@@ -78,6 +92,7 @@ pub fn saved(node: *Node, index: Index) error{SnapshotUnexpected}!void {
     const keep_from = @backingInt(index) -| node.config.snapshot_trailing;
     const through = @max(@backingInt(node.log.base.index), keep_from);
     compact(node, @fromBackingInt(@intCast(through)));
+    drop_tail_if_tight(node);
     assert(node.log.base.index.order(node.snapshot_index) != .gt);
     assert(node.effects_len == 0); // ADR-009: the driver asserts this step's Effects empty.
 }
@@ -119,18 +134,13 @@ pub fn send(node: *Node, slot: u32, peer: NodeId) void {
 }
 
 /// Handles one `install_snapshot` that passed `Message.validate`. Returns a `Conf*` error,
-/// changing nothing, when its configuration is over the node's `Config` caps. Preconditions:
-/// `effects_len == 0`; `member` is whether the sender is in the configuration. A snapshot whose
-/// index is `maxInt(u64)` cannot be a log position the node could extend: it is dropped.
-pub fn step_install(
-    node: *Node,
-    request: *const SnapshotRequest,
-    member: bool,
-) ConfError!void {
+/// changing nothing, when its configuration is over the node's `Config` caps. Precondition:
+/// `effects_len == 0`. A snapshot whose index is `maxInt(u64)` cannot be a log position the node
+/// could extend: it is dropped.
+pub fn step_install(node: *Node, request: *const SnapshotRequest) ConfError!void {
     const head = &request.header;
     assert(head.from != node.config.id);
     assert(node.effects_len == 0);
-    if (!member) return;
 
     try conf_check(node, &request.configuration);
     if (head.term.order(node.term) == .lt) return reply(node, head.from, .zero);

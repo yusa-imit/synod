@@ -213,15 +213,15 @@ test "node: a stale-term request never persists, truncates, appends or applies" 
     }
 }
 
-test "node: a higher-term message from an unknown sender is not an error and not adopted" {
+test "node: a higher term counts, also from a sender that the configuration does not know" {
     var rig: Rig = undefined;
     try rig.init(testing.allocator, config, &quiet_restore, 1);
     defer rig.deinit(testing.allocator);
 
     const message = fixtures.vote_response(9, 1, 8, false);
-    const effects = try rig.receive(&message);
-    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .save_hard_state));
-    try expect_unchanged(&rig, quiet_status(3, 2));
+    const saved = try fixtures.only_hard_state(try rig.receive(&message));
+    try testing.expectEqual(fixtures.hard_state_of(8, 0, 0), saved);
+    try expect_unchanged(&rig, quiet_status(8, 0));
 }
 
 test "node: a message addressed to another node is StepMisrouted and mutates nothing" {
@@ -444,7 +444,7 @@ fn draw_message(random: std.Random, model: *const Model) Draw {
         error.MessageNodeInvalid
     else
         error.StepMisrouted;
-    const adopts = expected == null and from != 9 and message_term > model.term;
+    const adopts = expected == null and message_term > model.term;
     return .{ .message = message, .expected = expected, .adopts = adopts };
 }
 

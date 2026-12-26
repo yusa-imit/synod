@@ -111,7 +111,7 @@ pub const config: Config = .{
 /// Slots an `Effects` view can hold: `peers_max + 9` with `peers_max = 2 * voters_max +
 /// learners_max - 1` (ADR-007), derived here from `config`, never read from the node.
 pub fn effects_capacity(node_config: Config) u32 {
-    const peers_max = 2 * node_config.voters_max + node_config.learners_max - 1;
+    const peers_max = 2 * node_config.voters_max + node_config.learners_max;
     return peers_max + 9;
 }
 
@@ -604,7 +604,7 @@ pub fn accept(rig: *Rig, request: AppendRequest) !Effects {
 /// those peers (all captured before the first step); follow-up sends are not answered. Returns
 /// the effects of the last step.
 pub fn accept_each(rig: *Rig, effects: Effects, peers: []const u64) !Effects {
-    var requests: [16]AppendRequest = undefined;
+    var requests: [types.voters_max * 2]AppendRequest = undefined;
     assert(peers.len <= requests.len);
     for (peers, 0..) |peer, i| requests[i] = try append_to(effects, peer);
     var last: Effects = .{ .items = &.{} };

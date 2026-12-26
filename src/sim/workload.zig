@@ -20,7 +20,13 @@
 //! was given. Any other outcome (another entry there, the proposer crashing) leaves it pending
 //! for good and retires the client index: the slot gets a fresh index, because a pending
 //! operation stays outstanding for `HistoryChecker`'s one-operation-per-client rule. A put never
-//! writes 0 (the initial register) and `invoke < complete` strictly.
+//! writes 0 (the initial register) and `invoke < complete` strictly: an operation that a lone
+//! voter completes in the event that invoked it counts as completed by the next event, and its
+//! slot takes a fresh index too.
+//!
+//! Reads: with `Reads.index` a get leaves no entry in the log. It is a ReadIndex read of the node,
+//! completed with the register's value when the node says that the read is ready
+//! (`read_completed`), and pending for good when the read failed (`read_failed`).
 //!
 //! Snapshot stream (little-endian): `"SKV1"`, version u8 (1), keys u16, `keys` values u64, crc32
 //! of every byte before it; `11 + 8 * keys` bytes.
@@ -368,6 +374,8 @@ fn parse(entry: *const Entry, keys_count: usize) Parsed {
     return .{ .command = command };
 }
 
+/// `log_index` is where the proposed entry stands, or zero for a ReadIndex read, whose `ctx` is
+/// the command's `op_id`.
 pub const Invocation = struct { node_index: u8, log_index: Index, event_index: u64 };
 
 /// What a client slot is doing.
@@ -387,7 +395,20 @@ const Slot = struct { client_index: u16, state: SlotState, op: u32 };
 const Meta = struct { node_index: u8, log_index: Index, op_id: u32 };
 
 pub const Workload = struct {
-    pub const Fault = enum(u8) { none = 1, ack_uncommitted = 2 };
+    pub const Fault = enum(u8) {
+        none = 1,
+        ack_uncommitted = 2,
+        /// With `Reads.index`: a node that believes it leads answers a get at once.
+        stale_read = 3,
+    };
+
+    /// How a get is served.
+    pub const Reads = enum(u8) {
+        /// As an entry of the log, like a put.
+        log = 1,
+        /// By ReadIndex.
+        index = 2,
+    };
 
     pub const Options = struct {
         /// Concurrent clients; 0 = no workload.
@@ -398,6 +419,7 @@ pub const Workload = struct {
         /// A command is due every `[1, op_interval_ms_max]` ms.
         op_interval_ms_max: u32,
         fault: Fault,
+        reads: Reads = .log,
     };
 
     /// `ops_invoked == history().len`; `ops_completed` counts records with a complete event;
@@ -592,13 +614,65 @@ pub const Workload = struct {
             const op = &workload.ops[slot.op];
             if (command.client_index != op.client_index) return error.WorkloadInvariant;
 
-            if (event_index <= op.invoke_event) return error.WorkloadInvariant;
+            if (event_index < op.invoke_event) return error.WorkloadInvariant;
 
-            op.complete_event = event_index;
             if (op.kind == .get) op.value = record.result;
-            workload.completed += 1;
-            slot.state = .free;
+            workload.complete(slot, event_index);
         }
+    }
+
+    /// The operation of `slot` is completed in event `event_index`, or in the one after it if it
+    /// was invoked in this one. Then the next invoke could be that same event, and the two must
+    /// be apart for the checker: the slot takes a fresh client index.
+    fn complete(workload: *Workload, slot: *Slot, event_index: u64) void {
+        const op = &workload.ops[slot.op];
+        assert(slot.state == .busy);
+        assert(op.complete_event == null);
+        assert(event_index >= op.invoke_event);
+        op.complete_event = @max(event_index, op.invoke_event + 1);
+        workload.completed += 1;
+        if (event_index == op.invoke_event) return workload.slot_renew(slot);
+        slot.state = .free;
+    }
+
+    /// The register that the ReadIndex read `ctx` of node `node_index` wants, or null if nobody
+    /// waits for that read.
+    pub fn read_key(workload: *const Workload, node_index: u8, ctx: u64) ?u16 {
+        const at = workload.read_slot(node_index, ctx) orelse return null;
+        return workload.ops[workload.slots[at].op].key;
+    }
+
+    /// The read `ctx` of node `node_index` found `value`. Precondition: `read_key` knows it.
+    pub fn read_completed(
+        workload: *Workload,
+        node_index: u8,
+        ctx: u64,
+        value: u64,
+        event_index: u64,
+    ) void {
+        const slot = &workload.slots[workload.read_slot(node_index, ctx).?];
+        assert(workload.ops[slot.op].kind == .get);
+        workload.ops[slot.op].value = value;
+        workload.complete(slot, event_index);
+    }
+
+    /// The read `ctx` of node `node_index` failed: nobody will ever know what it would have found.
+    pub fn read_failed(workload: *Workload, node_index: u8, ctx: u64) void {
+        const at = workload.read_slot(node_index, ctx) orelse return;
+        workload.slot_renew(&workload.slots[at]);
+    }
+
+    /// The slot whose operation is the ReadIndex read `ctx` of node `node_index`.
+    fn read_slot(workload: *const Workload, node_index: u8, ctx: u64) ?usize {
+        for (workload.slots, 0..) |slot, at| {
+            if (slot.state != .busy) continue;
+
+            const meta = workload.metas[slot.op];
+            if (meta.log_index != Index.zero) continue; // An entry of the log.
+
+            if (meta.node_index == node_index and meta.op_id == ctx) return at;
+        }
+        return null;
     }
 
     /// Node `node_index` crashed: every operation it proposed that is outstanding goes pending.

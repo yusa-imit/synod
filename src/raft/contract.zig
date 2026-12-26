@@ -23,7 +23,7 @@ pub const Config = struct {
     learners_max: u32,
     /// Unacknowledged `AppendRequest`s per peer; greater than zero.
     inflight_max: u32,
-    /// Slots in the node's log; greater than zero.
+    /// Slots in the node's log; greater than zero. Proposals leave a quarter of them free.
     log_entries_max: u32,
     /// Bytes in the node-owned entry-byte arena.
     log_bytes_max: u32,

@@ -29,6 +29,10 @@ pub const duration_ms_default: u64 = 10_000;
 /// Seeds a sweep runs when `-Dseeds` is absent.
 pub const seeds_count_default: u64 = 1000;
 
+/// Virtual milliseconds a cluster gets at most to agree once it is mended: a hundred times the
+/// election timeout. Nearly all need less than a second.
+pub const settle_ms_max: u64 = 10_000;
+
 /// The most workers a sweep has.
 pub const jobs_max: u32 = 64;
 
@@ -70,6 +74,7 @@ pub const Summary = struct {
     applied: u64,
     snapshots: u64,
     installs: u64,
+    changes: u64,
 
     pub const zero: Summary = std.mem.zeroes(Summary);
 
@@ -83,6 +88,7 @@ pub const Summary = struct {
         summary.applied += stats.applied;
         summary.snapshots += stats.snapshots;
         summary.installs += stats.installs;
+        summary.changes += stats.changes;
     }
 
     fn merge(summary: *Summary, other: *const Summary) void {
@@ -178,7 +184,10 @@ fn parse_u64(value: []const u8) ParseError!u64 {
 /// The sweep's `Options` for `seed`: `Options.sweep` plus seeded crashes, partitions, proposals
 /// and snapshots. Every fault field is spelled out so a library default cannot move the sweep.
 /// The nodes take a snapshot every 8, 16 or 32 entries and keep none, a quarter or half of them
-/// below it. Every eighth seed takes none, so that its log runs full.
+/// below it. Every eighth seed takes none, so that its log runs full. Half of the seeds change the
+/// members of the cluster, and half read by ReadIndex instead of through the log. A fifth of those
+/// with snapshots have room for the bytes of few entries, fewer than make a snapshot due. In the
+/// end the cluster is mended and has to agree, unless its log is full.
 pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     var options = sim.Options.sweep(seed);
     options.plant = plant;
@@ -195,7 +204,17 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
         const entries_min = @as(u32, 8) << @intCast(seed / 2 % 3);
         const trailing = [_]u32{ 0, entries_min / 4, entries_min / 2 };
         options.compact(entries_min, trailing[@intCast(seed / 6 % 3)]);
+        // A node whose store has lost its hard state may refuse to start, and stays down.
+        if (plant != .lose_synced_hard_state) options.settle_ms_max = settle_ms_max;
     }
+    if (seed / 2 % 2 == 1) {
+        options.reconfigure(1500, 1 + @as(u8, @intCast(seed / 4 % options.nodes_count)));
+    }
+    if (seed % 5 == 2 and options.raft.snapshot_entries_min > 0) {
+        options.raft.log_bytes_max = 12 * options.raft.message_limits.entry_bytes_max;
+    }
+    // Only a ReadIndex read can be stale.
+    if (seed / 4 % 2 == 1 or plant == .stale_read) options.workload.reads = .index;
     assert(options.faults.crash_percent + options.faults.partition_percent <= 100);
     assert(options.plant == plant);
     return options;
@@ -290,11 +309,12 @@ pub fn write_outcome(out: *Io.Writer, config: *const Config, outcome: *const Out
             assert(summary.seeds == config.seeds_count);
             try out.print("sim: ok: {d} seeds [{d}, {d}), {d} ms each: events={d} crashes={d} " ++
                 "partitions={d} truncates={d} proposed={d} applied={d} snapshots={d} " ++
-                "installs={d}\n", .{
+                "installs={d} changes={d}\n", .{
                 summary.seeds,      config.seed_first, config.seed_first + config.seeds_count,
                 config.duration_ms, summary.events,    summary.crashes,
                 summary.partitions, summary.truncates, summary.proposed,
                 summary.applied,    summary.snapshots, summary.installs,
+                summary.changes,
             });
         },
         .failed => |report| {
@@ -516,6 +536,7 @@ test "write_outcome: a green sweep prints the totals" {
         .applied = 5,
         .snapshots = 6,
         .installs = 0,
+        .changes = 7,
     } };
     try testing.expectEqualStrings("installs", outcome.passed.unused().?);
     var buffer: [512]u8 = undefined;

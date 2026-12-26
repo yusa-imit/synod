@@ -402,7 +402,9 @@ test "leader: each peer's batch starts at its own next index" {
 
 test "leader: a batch holds at most entries_max entries and the next batch resumes after it" {
     var rig: Rig = undefined;
-    try rig.init_fixed(testing.allocator, config, &fresh, low);
+    var roomy = config;
+    roomy.log_entries_max = 16;
+    try rig.init_fixed(testing.allocator, roomy, &fresh, low);
     defer rig.deinit(testing.allocator);
     _ = try elect(&rig, 3);
     for (0..5) |_| try testing.expectEqual(@as(usize, 1), (try propose(&rig, "x")).items.len);
@@ -709,8 +711,67 @@ test "leader: a full byte arena or slot table is ProposeLogFull with nothing sen
     try slots.init_fixed(testing.allocator, config, &fresh, low);
     defer slots.deinit(testing.allocator);
     _ = try elect(&slots, 3);
-    for (0..7) |_| _ = try propose(&slots, ""); // 8 of 8 slots, zero bytes each.
+    // 6 of 8 slots, zero bytes each: a quarter stays free for the first entry of a new leader.
+    for (0..5) |_| _ = try propose(&slots, "");
     try expect_rejected(&slots, "", error.ProposeLogFull);
+}
+
+test "leader: a log that runs full of uncommitted entries drops its tail, and saves nothing twice" {
+    var small = config;
+    small.snapshot_entries_min = 4;
+    small.snapshot_trailing = 3;
+    var log: [4]Entry = undefined;
+    for (&log, 1..) |*entry, at| entry.* = fixtures.entry(at, 1, "");
+    const restore = fixtures.restore_of(fixtures.hard_state_of(1, 0, 4), &log);
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, small, &restore, low);
+    defer rig.deinit(testing.allocator);
+    const first = try rig.node.step(.tick);
+    try testing.expectEqual(@as(u32, 1), fixtures.count_effects(first, .snapshot_due));
+    _ = try rig.node.step(.{ .snapshot_saved = idx(4) });
+    try testing.expectEqual(idx(1), rig.node.log.base.index); // Three kept.
+
+    _ = try elect(&rig, 3); // Nobody accepts an entry from now on.
+    try testing.expectEqual(idx(5), rig.node.status().last_index);
+    _ = try propose(&rig, "");
+    const last = try propose(&rig, ""); // 2 .. 7: six of eight slots.
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(last, .snapshot_due));
+    try expect_rejected(&rig, "", error.ProposeLogFull);
+    const next = try rig.node.step(.tick);
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(next, .snapshot_due));
+    try testing.expectEqual(idx(4), rig.node.log.base.index);
+    _ = try propose(&rig, "");
+}
+
+test "leader: a node whose log is full appends the first entry of its term once there is room" {
+    // Node 1 follows node 2 with 8 of 8 slots taken, two of them committed and none compacted.
+    var log: [8]Entry = undefined;
+    for (&log, 1..) |*entry, at| entry.* = fixtures.entry(at, 1, "");
+    var small = config;
+    small.snapshot_entries_min = 4;
+    small.snapshot_trailing = 1;
+    const full = fixtures.restore_of(fixtures.hard_state_of(1, 0, 2), &log);
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, small, &full, low);
+    defer rig.deinit(testing.allocator);
+
+    // Two applied entries are fewer than `snapshot_entries_min`, but the log is tight.
+    const first = try rig.node.step(.tick);
+    try testing.expectEqual(@as(u32, 1), fixtures.count_effects(first, .snapshot_due));
+
+    const won = try elect(&rig, 3);
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(won, .append));
+    try testing.expectEqual(idx(8), rig.node.status().last_index);
+    try expect_rejected(&rig, "", error.ProposeLogFull);
+    _ = try rig.node.step(.{ .snapshot_saved = idx(2) });
+    try testing.expectEqual(idx(2), rig.node.log.base.index); // The tail of one went as well.
+
+    const next = try rig.node.step(.tick);
+    try testing.expectEqual(@as(u32, 1), fixtures.count_effects(next, .append));
+    try testing.expectEqual(idx(9), rig.node.status().last_index);
+    try testing.expectEqual(rig.node.status().term, rig.node.log.last_term());
+    const later = try rig.node.step(.tick); // Once only.
+    try testing.expectEqual(@as(u32, 0), fixtures.count_effects(later, .append));
 }
 
 // ---- invariants -----------------------------------------------------------------------------

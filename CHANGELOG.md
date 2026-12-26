@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A cluster could be left without a leader for good after a membership change, though every node
+  was up. A node ignored whoever was not in its own configuration, so one that had been away
+  during a change never followed the leader that the change had brought, and a new member did not
+  vote before it had the entry that added it. A node that an uncommitted change drops never asked
+  for votes, though nobody else could win if only it held that entry. Messages now count whatever
+  the receiver's configuration says of the sender (thesis §4.1), and such a node campaigns until
+  the change is committed.
+- A cluster whose log had run full stopped for good: a new leader found no slot for the first
+  entry of its term, without which it commits nothing, and a snapshot was due only after
+  `snapshot_entries_min` entries, however few of them the bytes allowed. Proposals now leave a
+  quarter of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
+  again on every tick, a log that runs out of slots or bytes makes a snapshot due at once, and a
+  follower that has no room for a batch still takes its commit index.
+
 ### Changed
 
 - Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
@@ -17,6 +33,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `Driver.conf_change` changes the voters and learners of the cluster (leader only).
+- The simulator changes the members of the cluster (`sim.Options.reconfigure`), reads by ReadIndex
+  (`Workload.Reads.index`, `Plant.stale_read`), and can end a run by mending everything and asking
+  for a leader and for members that hold its whole log (`Simulation.settle`; `NoLeader`,
+  `MemberBehind`). The seed sweep does all three, and `Stats` gains `changes`.
 - `sim.Options.compact` turns snapshots on in a simulation.
 - Joint consensus in the node (plan 005 item 8): `Input.conf_change` makes a leader append
   `enter_joint(current, target)`; a configuration takes effect when its entry is appended and

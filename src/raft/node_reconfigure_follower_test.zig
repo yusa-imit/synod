@@ -2,7 +2,8 @@
 //! "Joint consensus"): a configuration takes effect when its `conf_change` entry is appended
 //! (follower, restore, leader alike) and rolls back on truncate, by rescanning `(base, from)`
 //! backward for the last `conf_change` entry, else the configuration as of the base; a node that
-//! is not a voter of its own configuration never grants a vote or pre-vote and never campaigns;
+//! is not a voter of its own configuration never campaigns, but it follows and votes for nodes that
+//! its configuration does not know (thesis §4.1), since theirs may be the newer one;
 //! corrupt conf bytes from a peer or the store are typed `Conf*` errors, never asserts.
 //!
 //! Assumed API that does not exist yet (the red reason): configuration changes on append,
@@ -353,31 +354,54 @@ test "follower: each corrupt conf entry from a peer is its typed error and chang
 
 // ---- non-voters ----------------------------------------------------------------------------
 
-test "non-voter: a learner never grants a vote or a pre-vote" {
+test "non-voter: a learner grants a pre-vote and a vote, since the asker may know better" {
     const restore = fixtures.restore_with(conf_of(&ids23, &.{}, &ids1), .empty, &.{});
     var rig: Rig = undefined;
     try start(&rig, &restore);
     defer rig.deinit(testing.allocator);
 
     const pre = fixtures.pre_vote_at(2, 1, 1, 0, 0);
-    try no_grant(try receive_checked(&rig, &pre));
+    try testing.expect(grants(try receive_checked(&rig, &pre)));
     const vote = fixtures.vote_request_at(2, 1, 1, 0, 0);
-    try no_grant(try receive_checked(&rig, &vote));
-    try testing.expectEqual(NodeId.none, rig.node.status().vote);
+    try testing.expect(grants(try receive_checked(&rig, &vote)));
+    try testing.expectEqual(node_id(2), rig.node.status().vote);
+
+    // One vote per term, as for everybody.
+    const rival = fixtures.vote_request_at(3, 1, 1, 0, 0);
+    try no_grant(try receive_checked(&rig, &rival));
+    try testing.expectEqual(node_id(2), rig.node.status().vote);
 }
 
-test "non-voter: a node outside the configuration never grants either" {
-    const outside = conf_of(&ids234, &.{}, &.{});
+test "non-voter: a node outside its configuration votes for a node that it does not know" {
+    const outside = conf_of(&ids23, &.{}, &.{});
     const restore = fixtures.restore_with(outside, .empty, &.{});
     var rig: Rig = undefined;
     try start(&rig, &restore);
     defer rig.deinit(testing.allocator);
 
-    const pre = fixtures.pre_vote_at(2, 1, 1, 0, 0);
-    try testing.expect(!grants(try receive_checked(&rig, &pre)));
-    const vote = fixtures.vote_request_at(2, 1, 1, 0, 0);
-    try testing.expect(!grants(try receive_checked(&rig, &vote)));
-    try testing.expectEqual(NodeId.none, rig.node.status().vote);
+    const pre = fixtures.pre_vote_at(4, 1, 1, 0, 0);
+    try testing.expect(grants(try receive_checked(&rig, &pre)));
+    const vote = fixtures.vote_request_at(4, 1, 1, 0, 0);
+    try testing.expect(grants(try receive_checked(&rig, &vote)));
+    try testing.expectEqual(node_id(4), rig.node.status().vote);
+}
+
+test "non-voter: a voter that missed a membership change follows the new leader and catches up" {
+    var rig: Rig = undefined; // Node 1 knows {1, 2, 3}; the cluster is {1, 4, 5} by now.
+    try start(&rig, &fresh3);
+    defer rig.deinit(testing.allocator);
+    const ids145 = [_]NodeId{ node_id(1), node_id(4), node_id(5) };
+    var enter: ConfBytes = .{};
+    var leave: ConfBytes = .{};
+    const missed = [_]Entry{
+        enter.entry(1, 1, .{ .enter_joint = conf_of(&ids145, &ids3, &.{}) }),
+        leave.entry(2, 1, .{ .leave_joint = conf_of(&ids145, &.{}, &.{}) }),
+    };
+    const request = request_of(4, 2, 0, 0, 2, &missed);
+    try expect_ack(try receive_checked(&rig, &request), 4, 2);
+    try testing.expectEqual(node_id(4), rig.node.status().leader);
+    try testing.expectEqual(idx(2), rig.node.status().commit_index);
+    try expect_configuration(conf_of(&ids145, &.{}, &.{}), rig.node.configuration_current());
 }
 
 test "non-voter: neither a learner nor an outsider ever campaigns, however long it waits" {
@@ -411,34 +435,97 @@ test "non-voter: a voter that only the outgoing set names still campaigns" {
     try testing.expectEqual(@as(u32, 3), count_effects(effects, .send)); // 2, 3, 4.
 }
 
-test "non-voter: a node removed by an appended leave_joint stops voting at once" {
-    var rig: Rig = undefined;
-    try start(&rig, &fresh3);
-    defer rig.deinit(testing.allocator);
+/// Node 1 follows node 2 and holds the change from {1, 2, 3} to {2, 3, 4}, which leaves it out. The
+/// first entry is committed, the second is if `committed`.
+fn start_removed(rig: *Rig, committed: bool) !void {
+    try start(rig, &fresh3);
+    errdefer rig.deinit(testing.allocator);
     var enter: ConfBytes = .{};
     const joint = [_]Entry{enter.entry(1, 1, .{ .enter_joint = conf_of(&ids234, &ids3, &.{}) })};
     const first = request_of(2, 1, 0, 0, 0, &joint);
-    _ = try receive_checked(&rig, &first);
-
-    // Still a voter through the outgoing set: a term-2 candidate with our log gets the vote.
-    const vote = fixtures.vote_request_at(3, 1, 2, 1, 1);
-    try testing.expect(grants(try receive_checked(&rig, &vote)));
-    try testing.expectEqual(node_id(3), rig.node.status().vote);
+    _ = try receive_checked(rig, &first);
 
     var leave: ConfBytes = .{};
-    const settled = [_]Entry{leave.entry(2, 2, .{ .leave_joint = conf_of(&ids234, &.{}, &.{}) })};
-    const second = request_of(3, 2, 1, 1, 0, &settled);
-    _ = try receive_checked(&rig, &second);
+    const settled = [_]Entry{leave.entry(2, 1, .{ .leave_joint = conf_of(&ids234, &.{}, &.{}) })};
+    const second = request_of(2, 1, 1, 1, if (committed) 2 else 1, &settled);
+    _ = try receive_checked(rig, &second);
     try expect_configuration(conf_of(&ids234, &.{}, &.{}), rig.node.configuration_current());
+}
 
-    const later = fixtures.vote_request_at(4, 1, 3, 2, 2);
-    try no_grant(try receive_checked(&rig, &later));
-    try testing.expect(rig.node.status().vote != node_id(4));
+test "non-voter: a node whose removal is committed never campaigns again" {
+    var rig: Rig = undefined;
+    try start_removed(&rig, true);
+    defer rig.deinit(testing.allocator);
+
     for (0..45) |_| {
         const effects = try step_checked(&rig, .tick);
         try testing.expect(count_effects(effects, .send) == 0);
     }
     try testing.expectEqual(Role.follower, rig.node.status().role);
+}
+
+test "non-voter: a node whose removal is not committed can lead, and steps down once it is" {
+    // Only node 1 and node 2, which is gone, hold the entry that removes node 1. Nodes 3 and 4 are
+    // the quorum of {2, 3, 4} that is left, and neither can win: node 1 has the longer log.
+    var alone: Rig = undefined;
+    try start_removed(&alone, false);
+    defer alone.deinit(testing.allocator);
+    const one_vote = fixtures.elect_checked(&alone, &.{3}); // Its own vote does not count.
+    try testing.expectError(error.TestUnexpectedResult, one_vote);
+
+    var rig: Rig = undefined;
+    try start_removed(&rig, false);
+    defer rig.deinit(testing.allocator);
+    const won = try fixtures.elect_checked(&rig, &.{ 3, 4 });
+    try testing.expectEqual(idx(3), rig.node.status().last_index); // The entry of its term.
+    const to_last = try fixtures.append_to(won, 4);
+    _ = try fixtures.accept(&rig, try fixtures.append_to(won, 3));
+    try testing.expectEqual(Role.leader, rig.node.status().role); // It does not count itself.
+    _ = try fixtures.accept(&rig, to_last);
+    try testing.expectEqual(idx(3), rig.node.status().commit_index);
+    try testing.expectEqual(Role.follower, rig.node.status().role);
+    for (0..45) |_| _ = try step_checked(&rig, .tick);
+    try testing.expectEqual(Role.follower, rig.node.status().role);
+}
+
+fn ids_from(first: u64) [16]NodeId {
+    var ids: [16]NodeId = undefined;
+    for (&ids, first..) |*id, value| id.* = node_id(value);
+    return ids;
+}
+
+test "non-voter: a leader outside the largest joint configuration has room for every member" {
+    // Node 1 has not heard that anything is committed: not the change to `two`, and not that to
+    // `three`. As far as it knows it is still a voter, and it has the longest log.
+    const one = ids_from(1);
+    const two = ids_from(17);
+    const three = ids_from(33);
+    const learners = ids_from(49);
+    var bytes: [3]ConfBytes = @splat(.{});
+    const log = [_]Entry{
+        bytes[0].entry(1, 1, .{ .enter_joint = conf_of(&two, &one, &.{}) }),
+        bytes[1].entry(2, 1, .{ .leave_joint = conf_of(&two, &.{}, &.{}) }),
+        bytes[2].entry(3, 1, .{ .enter_joint = conf_of(&three, &two, &learners) }),
+    };
+    var large = cfg;
+    large.voters_max = 16;
+    large.learners_max = 16;
+    large.log_entries_max = 16;
+    large.log_bytes_max = 16 * membership.conf_bytes_max;
+    large.message_limits.entry_bytes_max = membership.conf_bytes_max;
+    const settled = conf_of(&one, &.{}, &.{});
+    const restore = fixtures.restore_with(settled, fixtures.hard_state_of(1, 0, 0), &log);
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, large, &restore, 0);
+    defer rig.deinit(testing.allocator);
+
+    const majorities = [_]u64{ 17, 18, 19, 20, 21, 22, 23, 24, 25 } ++
+        [_]u64{ 33, 34, 35, 36, 37, 38, 39, 40, 41 };
+    const won = try fixtures.elect_checked(&rig, &majorities);
+    try testing.expectEqual(@as(u32, 48), count_effects(won, .send));
+    _ = try fixtures.accept_each(&rig, won, &majorities);
+    try testing.expectEqual(idx(4), rig.node.status().commit_index);
+    try expect_configuration(conf_of(&three, &.{}, &learners), rig.node.configuration_current());
 }
 
 // ---- model ---------------------------------------------------------------------------------

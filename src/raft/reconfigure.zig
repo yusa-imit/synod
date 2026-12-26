@@ -191,11 +191,19 @@ pub fn step_end(node: *Node) void {
     assert(node.progress_len == 0);
 }
 
-/// Whether this node votes in its own configuration. A non-voter never grants a vote or a
-/// pre-vote and never campaigns.
-pub fn self_is_voter(node: *const Node) bool {
+/// Whether this node asks for votes when it hears of no leader: a voter of its configuration does,
+/// and so does one of the configuration as of its commit index, though a later one drops it. The
+/// others may need it (thesis §4.2.2): the entry that drops it need not be committed, and if only
+/// this node has it, nobody else can win, for its log is longer than theirs and its vote is
+/// missing. It does not count itself, and steps down once the entry is committed (`step_end`). A
+/// learner or a node that has always been outside waits.
+pub fn may_campaign(node: *Node) bool {
+    const id = node.config.id;
     const sets = &node.configuration;
-    return election.is_voter(sets.voters, sets.voters_outgoing, node.config.id);
+    if (election.is_voter(sets.voters, sets.voters_outgoing, id)) return true;
+    if (node.configuration_index.order(node.commit_index) != .gt) return false;
+    const committed = configuration_at(node, node.commit_index);
+    return election.is_voter(committed.voters, committed.voters_outgoing, id);
 }
 
 /// Returns the first violated configuration invariant.

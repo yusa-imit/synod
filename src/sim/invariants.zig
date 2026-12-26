@@ -14,7 +14,9 @@
 //! holding the indexes `base + 1 ..= status.last_index` (`base = last_index - log.len`). All
 //! indexes the checker keeps are absolute; chosen entries are remembered up to
 //! `chosen_entries_max`. Two windows are compared on the indexes they share, and what a node
-//! compacted below its base is not re-read.
+//! compacted below its base is not re-read. A lone voter can append, commit, apply and compact an
+//! entry in one step, so that no window ever shows it: such an entry is `unseen` until the node
+//! reports it as applied, which it has to do before the next `observe`.
 //!
 //! Fingerprints are in-process only: they are never persisted or compared across builds.
 //!
@@ -210,6 +212,8 @@ pub const Checker = struct {
     digests: []DigestSlot, // log_entries_max slots; index `i` lives in slot `i % len`.
     digest_newest: u64, // The highest applied index any `state_digest` reported.
     chosen_max: u32,
+    unseen_low: u32, // The chosen indexes `unseen_low + 1 ..= unseen_high` have no fingerprint yet.
+    unseen_high: u32,
     leader_terms: u32,
 
     /// Allocates every slice from `gpa`; the checker starts clean. `deinit` frees them.
@@ -257,6 +261,8 @@ pub const Checker = struct {
             .digests = digests,
             .digest_newest = 0,
             .chosen_max = 0,
+            .unseen_low = 0,
+            .unseen_high = 0,
             .leader_terms = 0,
         };
     }
@@ -288,6 +294,8 @@ pub const Checker = struct {
             assert(first.node_index < checker.options.nodes_count);
             for (observations[at + 1 ..]) |second| assert(first.node_index != second.node_index);
         }
+        // A leader dropped an entry that it never applied.
+        if (checker.unseen_low < checker.unseen_high) return checker.fail(.state_machine_safety);
         for (observations) |*one| { // First, so a second leader is named before its symptoms.
             if (one.status.role == .leader) try checker.leader_table(one);
         }
@@ -319,6 +327,11 @@ pub const Checker = struct {
         if (at != memory.applied + 1) return checker.fail(.state_machine_safety);
         if (at > memory.commit) return checker.fail(.state_machine_safety);
         assert(memory.commit <= checker.chosen_max); // A commit is chosen when observed.
+        if (at == @as(u64, checker.unseen_low) + 1 and at <= checker.unseen_high) {
+            checker.chosen_prints[@intCast(at - 1)] = entry_fingerprint;
+            checker.unseen_low += 1;
+        }
+        assert(!checker.is_unseen(at - 1)); // Applies come in order.
         const chosen = checker.chosen_prints[@intCast(at - 1)];
         if (chosen != entry_fingerprint) return checker.fail(.state_machine_safety);
         memory.applied = at;
@@ -447,10 +460,14 @@ pub const Checker = struct {
         }
         const term: u64 = @backingInt(one.status.term);
         for (@as(usize, @intCast(seen))..@as(usize, @intCast(commit))) |i| {
-            const have = if (i < base) // Compacted: chosen already, or in a leader's old window.
-                checker.compacted_print(one, i) orelse return checker.fail(.state_machine_safety)
+            const seen_print = if (i < base) // Compacted: chosen, or in a leader's old window.
+                checker.compacted_print(one, i)
             else
                 checker.scratch[i - @as(usize, @intCast(base))];
+            const have = seen_print orelse blk: {
+                if (!checker.unseen_add(one, i)) return checker.fail(.state_machine_safety);
+                break :blk 0;
+            };
             if (i < checker.chosen_max) {
                 if (have != checker.chosen_prints[i]) {
                     return checker.fail(.state_machine_safety);
@@ -464,6 +481,31 @@ pub const Checker = struct {
             checker.chosen_max += 1;
         }
         memory.commit = commit;
+    }
+
+    /// Whether the entry at the 0-based position `at` is chosen without a fingerprint so far.
+    fn is_unseen(checker: *const Checker, at: usize) bool {
+        assert(checker.unseen_low <= checker.unseen_high);
+        assert(checker.unseen_high <= checker.chosen_max);
+        return at >= checker.unseen_low and at < checker.unseen_high;
+    }
+
+    /// Notes that `one` chose the entry at the 0-based position `at` and compacted it before
+    /// anybody saw it. Returns false when it cannot have: only a leader chooses, or a node that led
+    /// this term and stepped down in the same step.
+    fn unseen_add(checker: *Checker, one: *const Observation, at: usize) bool {
+        assert(at == checker.chosen_max);
+        const memory = &checker.nodes[one.node_index];
+        const led = memory.leading and memory.leader_term == @backingInt(one.status.term);
+        if (one.status.role != .leader and !led) return false;
+        if (at >= checker.options.chosen_entries_max) return true; // `ChosenExhausted` follows.
+        if (checker.unseen_low == checker.unseen_high) {
+            checker.unseen_low = @intCast(at);
+            checker.unseen_high = @intCast(at);
+        }
+        assert(checker.unseen_high == at); // One leader commits per step, in order.
+        checker.unseen_high += 1;
+        return true;
     }
 
     /// The fingerprint at the absolute 0-based position `at`, below the window of `one`, that a
@@ -529,6 +571,7 @@ pub const Checker = struct {
         for (first..checker.chosen_max) |i| {
             if (checker.chosen_terms[i] > term) continue;
             if (i >= last) return checker.fail(.leader_completeness);
+            if (checker.is_unseen(i)) continue;
             if (checker.scratch[i - @as(usize, @intCast(base))] != checker.chosen_prints[i]) {
                 return checker.fail(.leader_completeness);
             }

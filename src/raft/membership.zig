@@ -21,6 +21,8 @@ const NodeId = types.NodeId;
 pub const conf_magic = "SYCC".*;
 pub const conf_version: u8 = 1;
 pub const conf_ids_max: u32 = 2 * types.voters_max + types.learners_max;
+/// Nodes that a leader can hear of at once: all members, and itself, which need not be one.
+pub const nodes_max: u32 = conf_ids_max + 1;
 pub const conf_bytes_max: u32 = header_bytes + 8 * conf_ids_max;
 
 /// Magic, version, kind and three counts.
@@ -172,7 +174,7 @@ pub fn quorum_index(configuration: *const Configuration, matches: *const Matches
 /// joint, of `voters_outgoing`. A voter in both sets counts in both.
 pub fn quorum_reached(configuration: *const Configuration, ids: []const NodeId) bool {
     assert(configuration.voters.len > 0);
-    assert(ids.len <= conf_ids_max);
+    assert(ids.len <= nodes_max);
     if (count_in(configuration.voters, ids) < majority(@intCast(configuration.voters.len))) {
         return false;
     }
