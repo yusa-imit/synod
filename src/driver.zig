@@ -5,8 +5,11 @@
 //! `raft.Node` per call, and runs the returned `Effects` in phase order: the persist phase
 //! (`truncate`, `append`, `save_hard_state`), one `sync`, then `send`, then `apply`.
 //!
-//! Invariants: an `unsynced` flag is set by every persist effect and cleared by `sync`; it is
-//! asserted clear before each send and apply, so a vote or ack never leaves before it is durable.
+//! Invariants: an `unsynced` flag is set by every persist effect that a promise to a peer rests on
+//! and cleared by `sync`; it is asserted clear before each send and apply, so a vote or ack never
+//! leaves before it is durable. A `save_hard_state` that only moves the commit index is not one of
+//! them: a node that has forgotten it learns it again, so it waits for the next `sync` and a
+//! commit costs none of its own.
 //! Phases are asserted non-decreasing as each effect executes. Any `Fault` stops the driver
 //! (`stopped`); a stopped driver asserts on every later call and the only recovery is a fresh
 //! `Driver.init` over the same store (ADR-006 crash model). A rejected `receive` or `propose`
@@ -69,11 +72,15 @@ pub const Driver = struct {
     options: Options,
     /// Clock reading, in milliseconds, up to which ticks have been delivered.
     last_tick_ms: u64,
+    /// The term and vote that the store has been given; a peer may hold this node to both.
+    promised: Promised,
     /// `snapshot_bytes_max` bytes the state machine snapshots into; owned, freed by `deinit`.
     snapshot_buffer: []u8,
     /// `reads_max` slots: the reads that completed in the last call (`reads_done`); owned.
     reads_done_buffer: []ReadDone,
     reads_done_len: u32,
+
+    const Promised = struct { term: types.Term, vote: types.NodeId };
 
     /// `tick_ms` is the logical tick length; at most `ticks_per_poll_max` ticks run per `poll`.
     pub const Options = struct { tick_ms: u32, ticks_per_poll_max: u32 };
@@ -150,6 +157,7 @@ pub const Driver = struct {
             try deps.state_machine.restore(&reader);
         }
         driver.stopped = false;
+        driver.promised = .{ .term = restore.hard_state.term, .vote = restore.hard_state.vote };
         driver.deps = deps;
         driver.options = options;
         driver.last_tick_ms = deps.clock.now_ms();
@@ -375,6 +383,15 @@ pub const Driver = struct {
         }
     }
 
+    /// Whether saving `hard_state` needs a `sync` before anything is sent: only if it holds a term
+    /// or vote that the store did not have.
+    fn promises(driver: *Driver, hard_state: *const types.HardState) bool {
+        const given = driver.promised;
+        assert(hard_state.term.order(given.term) != .lt);
+        driver.promised = .{ .term = hard_state.term, .vote = hard_state.vote };
+        return hard_state.term != given.term or hard_state.vote != given.vote;
+    }
+
     /// Runs one step's effects in order. The persist phase sets `unsynced`; the first later
     /// effect of a send or apply phase is preceded by exactly one `sync`.
     fn execute(driver: *Driver, effects: Effects) Fault!void {
@@ -395,7 +412,10 @@ pub const Driver = struct {
             switch (effect.*) {
                 .truncate => |from| try store.truncate(from),
                 .append => |entries| try store.append(entries),
-                .save_hard_state => |*hard_state| try store.save_hard_state(hard_state),
+                .save_hard_state => |*hard_state| {
+                    try store.save_hard_state(hard_state);
+                    if (!driver.promises(hard_state)) continue;
+                },
                 .send => |*message| driver.deps.transport.send(message),
                 .apply => |entries| {
                     for (entries) |*entry| try driver.deps.state_machine.apply(entry);

@@ -936,10 +936,30 @@ pub const Simulation = struct {
             else => return err,
         }
         if (!sim_node.torn_pending) return err;
+        try simulation.last_commit(slot);
         const unsynced: u64 = sim_node.store.unsynced_count();
         const keep: u32 = @intCast(simulation.faults_prng.uint_less_than(unsynced + 1));
         simulation.node_down(io, slot, keep, true);
         simulation.restart_schedule(slot);
+    }
+
+    /// Tells the checker what node `slot` committed in the step that it now dies in, if it got as
+    /// far as to apply it: all that this rests on was durable by then, and the peers may have been
+    /// told. No client has heard of it.
+    fn last_commit(simulation: *Simulation, slot: u8) Error!void {
+        const sim_node = &simulation.nodes[slot];
+        assert(!sim_node.down);
+        const applied = sim_node.kv.drain();
+        if (applied.len == 0) return;
+        try simulation.checker.observe(&.{.{
+            .node_index = slot,
+            .status = sim_node.driver.node.status(),
+            .log = sim_node.driver.node.entries(),
+        }});
+        for (applied) |*record| {
+            try simulation.checker.applied(slot, record.index, record.entry_fingerprint);
+        }
+        assert(sim_node.kv.len == 0);
     }
 
     /// Takes node `slot` down: drops its driver, applies the crash to its store.

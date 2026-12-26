@@ -20,6 +20,9 @@ All notable changes to this project are documented in this file. Format follows
   quarter of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
   again on every tick, a log that runs out of slots or bytes makes a snapshot due at once, and a
   follower that has no room for a batch still takes its commit index.
+- A follower with room for some of a batch, but not for all of it, took nothing, and as its log was
+  not full it did nothing to make room either: it stayed behind for as long as the leader had
+  that much to send. It takes and acknowledges what fits.
 - A leader that was cut off from the others went on leading, and took proposals that it could never
   commit, until it heard from them again. It steps down when no quorum has answered it for an
   election timeout (thesis §6.2).
@@ -30,6 +33,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Changed
 
+- A commit costs no `sync` of its own. The driver used to sync the store whenever the commit index
+  moved, so every write waited for the disk twice on each node. The index is durable with the
+  next sync now; a node that loses it in a crash learns it again.
 - `Driver.propose` returns where the proposal stands in the log (`Driver.Proposed`: index and term)
   instead of nothing, so that a caller can tell later whether it was committed or lost.
 - Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
