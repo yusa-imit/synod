@@ -1,8 +1,10 @@
-//! synod.adapters — Opt-in adapters: sirocco Transport, strata LogStore.
+//! synod.adapters — Opt-in adapters: a Transport.
 //!
-//! Planned files (see docs/PRD.md):
+//! Planned file (see docs/PRD.md):
 //!   - `adapters/sirocco_transport.zig`
-//!   - `adapters/strata_logstore.zig`
+//!
+//! The `LogStore` on a disk has landed as a module of its own, `synod_strata`
+//! (`adapters/strata.zig`, ADR-010), since it depends on strata.
 //!
 //! Status: stub. Public declarations are added as PRD phases land.
 

@@ -2,8 +2,8 @@
 //!
 //! Purpose: a `LogStore` (interfaces.zig) with no disk and no `Io`, so the simulator and the
 //! unit tests can stand in for a real durable store. Behaviour is pinned by
-//! `store_conformance.zig`, the one suite every implementation (including the future strata
-//! adapter, PRD 6B) must pass. `store_conformance` is re-exported here as `conformance`.
+//! `store_conformance.zig`, the one suite every implementation (including `synod_strata.DiskLog`)
+//! must pass. `store_conformance` is re-exported here as `conformance`.
 //!
 //! Invariants (`check_invariants`): `entries[i]` holds index `base_index + 1 + i` for
 //! `i < count`, terms are non-zero and non-decreasing, and the entry bytes are packed back to
@@ -174,6 +174,15 @@ pub const MemoryStore = struct {
         if (record.configuration.voters.ptr != self.node_ids.ptr) return error.SnapshotMisplaced;
     }
 
+    /// Makes a fresh store take entries from `index + 1` on. For a store that reads a compacted
+    /// log back, in which the first entries come before the snapshot that stands for those that
+    /// are gone. Until that is saved the store is not whole (`error.SnapshotMissing`).
+    pub fn start_above(self: *MemoryStore, index: Index) void {
+        assert(index != Index.zero);
+        assert(self.last_index() == Index.zero);
+        self.base_index = index;
+    }
+
     // -----------------------------------------------------------------------------------
     // LogStore methods (reached through `LogStore.init(&memory)`).
     // -----------------------------------------------------------------------------------
@@ -186,7 +195,7 @@ pub const MemoryStore = struct {
 
     /// Precondition: `entries` continue the log (`entries[0].index == last_index().next()`) and
     /// their first term is not below the last term held.
-    pub fn append(self: *MemoryStore, entries: []const Entry) LogStore.WriteError!void {
+    pub fn append(self: *MemoryStore, entries: []const Entry) error{StoreFull}!void {
         assert(entries.len > 0);
         assert(entries[0].index == self.last_index().next());
         assert(entries[0].term.order(self.last_term()) != .lt);
@@ -209,7 +218,7 @@ pub const MemoryStore = struct {
     }
 
     /// Precondition: `from` in `base_index + 1 ..= last_index().next()`.
-    pub fn truncate(self: *MemoryStore, from: Index) LogStore.UpdateError!void {
+    pub fn truncate(self: *MemoryStore, from: Index) error{}!void {
         assert(from.order(self.base_index) == .gt);
         assert(from.order(self.last_index().next()) != .gt);
         const keep: u32 = @intCast(@backingInt(from) - @backingInt(self.base_index) - 1);
@@ -232,10 +241,7 @@ pub const MemoryStore = struct {
         return found;
     }
 
-    pub fn save_hard_state(
-        self: *MemoryStore,
-        hard_state: *const HardState,
-    ) LogStore.UpdateError!void {
+    pub fn save_hard_state(self: *MemoryStore, hard_state: *const HardState) error{}!void {
         assert(hard_state.commit_index.order(self.last_index()) != .gt);
         self.hard_state = hard_state.*;
         assert(self.hard_state.eql(hard_state));
@@ -254,7 +260,7 @@ pub const MemoryStore = struct {
         self: *MemoryStore,
         snapshot: *const Snapshot,
         configuration: *const Configuration,
-    ) LogStore.WriteError!void {
+    ) error{StoreFull}!void {
         assert(snapshot.index.order(self.base_index) == .gt);
         assert(configuration.voters.len <= types.voters_max);
         if (snapshot.data.len > self.snapshot_data.len) return error.StoreFull;
@@ -287,17 +293,17 @@ pub const MemoryStore = struct {
     }
 
     // -----------------------------------------------------------------------------------
-    // Helpers.
+    // Helpers; the first two also for a store that has a `MemoryStore` inside.
     // -----------------------------------------------------------------------------------
 
     /// The term of the last entry held, or the snapshot's when the window is empty.
-    fn last_term(self: *MemoryStore) Term {
+    pub fn last_term(self: *MemoryStore) Term {
         if (self.count == 0) return self.base_term;
         return self.entries[self.count - 1].term;
     }
 
     /// True when `index` is in the window and its entry has `term_value`.
-    fn holds_term(self: *MemoryStore, index: Index, term_value: Term) bool {
+    pub fn holds_term(self: *MemoryStore, index: Index, term_value: Term) bool {
         if (index.order(self.last_index()) == .gt) return false;
         assert(index.order(self.base_index) == .gt);
         const position = @backingInt(index) - @backingInt(self.base_index) - 1;

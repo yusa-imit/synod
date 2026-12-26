@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. Amended by ADR-010: `build.zig.zon` names strata, lazily and for this repository's own
+tests; the `synod` module still imports std alone.
 
 ## Context
 

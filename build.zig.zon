@@ -3,7 +3,16 @@
     .version = "0.5.0",
     .fingerprint = 0x8494b6173f71ccc8, // Changing this has security and trust implications.
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    // Only the tests of `synod_strata` fetch it: a program that uses that module brings its own
+    // (docs/adr/0010-strata-disk-log.md). `synod` itself depends on nothing (ADR-001).
+    .dependencies = .{
+        .strata = .{
+            // No release of it has the log without pages yet, so this is a commit of its main
+            .url = "https://github.com/yusa-imit/strata/archive/3c3b8746eea2cf086b9b0e3356a7900385e087a0.tar.gz",
+            .hash = "strata-0.6.0-eginAXdOHwBBbHK8GZzV46hU1ViX7m-mlsOul4X_7IVz",
+            .lazy = true,
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
