@@ -20,9 +20,18 @@ All notable changes to this project are documented in this file. Format follows
   quarter of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
   again on every tick, a log that runs out of slots or bytes makes a snapshot due at once, and a
   follower that has no room for a batch still takes its commit index.
+- A leader that was cut off from the others went on leading, and took proposals that it could never
+  commit, until it heard from them again. It steps down when no quorum has answered it for an
+  election timeout (thesis §6.2).
+- A peer whose window was full, or that was being sent a snapshot, heard nothing from its leader
+  meanwhile and could call an election. It gets heartbeats now.
+- A ReadIndex read waited for the next heartbeat. It asks the quorum at once and takes one round
+  trip, two at most when many come together.
 
 ### Changed
 
+- `Driver.propose` returns where the proposal stands in the log (`Driver.Proposed`: index and term)
+  instead of nothing, so that a caller can tell later whether it was committed or lost.
 - Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
   build synod. No declaration, wire or on-disk format changed, and seeded simulator runs replay
   exactly as on 0.16.0.
@@ -37,7 +46,8 @@ All notable changes to this project are documented in this file. Format follows
 - The simulator changes the members of the cluster (`sim.Options.reconfigure`), reads by ReadIndex
   (`Workload.Reads.index`, `Plant.stale_read`), and can end a run by mending everything and asking
   for a leader and for members that hold its whole log (`Simulation.settle`; `NoLeader`,
-  `MemberBehind`). The seed sweep does all three, and `Stats` gains `changes`.
+  `MemberBehind`). A leader that stays in office alone is `LeaderWithoutQuorum`. The seed sweep does
+  all three, and `Stats` gains `changes`.
 - `sim.Options.compact` turns snapshots on in a simulation.
 - Joint consensus in the node (plan 005 item 8): `Input.conf_change` makes a leader append
   `enter_joint(current, target)`; a configuration takes effect when its entry is appended and

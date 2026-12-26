@@ -7,6 +7,10 @@
 //! configuration at check time (`emit`). `round_min` never decreases, so the confirmed reads are
 //! a FIFO prefix. A step-down fails every pending read (`fail_all`, from `leader.reset`).
 //!
+//! A read does not wait for the next heartbeat: it has every peer asked at once (`ask_if_due`),
+//! and the reads that come before that is answered share the round after it. So a read takes one
+//! round trip, two at most, however many there are.
+//!
 //! Layout the tests pin:
 //!   - `Storage.pending[0..len]` are the reads in registration order, each `{read, round_min}`;
 //!     `read.index` is the commit index at registration, `round_min` is `rounds.id_next` then.
@@ -36,6 +40,9 @@ pub const Storage = struct {
     out: []Read,
     /// One highest-acked round per progress slot (`node_init.progress_capacity`).
     acked: []u64,
+    /// The id of the first round of the last sweep, a round to every peer at once; 0 before any.
+    /// It answers the reads with `round_min <= swept`.
+    swept: u64,
     len: u32,
     /// Reads failed in this step and not yet emitted, at `out[reads_max..][0..failed]`.
     failed: u32,
@@ -44,6 +51,7 @@ pub const Storage = struct {
         .pending = &.{},
         .out = &.{},
         .acked = &.{},
+        .swept = 0,
         .len = 0,
         .failed = 0,
     };
@@ -63,7 +71,14 @@ pub const Storage = struct {
         @memset(pending, .{ .read = none, .round_min = 0 });
         @memset(out, none);
         @memset(acked, 0);
-        return .{ .pending = pending, .out = out, .acked = acked, .len = 0, .failed = 0 };
+        return .{
+            .pending = pending,
+            .out = out,
+            .acked = acked,
+            .swept = 0,
+            .len = 0,
+            .failed = 0,
+        };
     }
 
     pub fn deinit(storage: *const Storage, gpa: Allocator) void {
@@ -82,6 +97,7 @@ pub fn leader_start(node: *Node) void {
     assert(node.reads.len == 0);
     assert(node.reads.failed == 0);
     @memset(node.reads.acked, 0);
+    node.reads.swept = 0;
 }
 
 /// `Input.read_index`: records `{ctx, index = commit, round_min = rounds.id_next}`.
@@ -119,6 +135,30 @@ pub fn ack(node: *Node, slot: u32, round: u64) void {
     const held = &node.reads.acked[slot];
     held.* = @max(held.*, round);
     assert(held.* >= round);
+}
+
+/// Every peer is being sent a round now, a heartbeat or `leader.contact_all`: what waits is
+/// answered by it. Call before the sends.
+pub fn on_sweep(node: *Node) void {
+    assert(node.role == .leader);
+    assert(node.reads.swept <= node.rounds.id_next);
+    node.reads.swept = node.rounds.id_next;
+}
+
+/// Asks every peer whether it still follows us if a read waits for that and no round on its way
+/// can tell. At most one sweep is out at a time: the reads that come meanwhile share the next one,
+/// which leaves with the answer that completes this one. A lost one is made up for by the next
+/// heartbeat. Call before anything of the step is applied, for this sends.
+pub fn ask_if_due(node: *Node) void {
+    const storage = &node.reads;
+    if (node.role != .leader) return;
+    const waiting = for (storage.pending[0..storage.len]) |held| {
+        if (!confirmed(node, held.round_min)) break held;
+    } else return;
+    if (waiting.round_min <= storage.swept) return;
+    on_sweep(node);
+    leader_module.contact_all(node);
+    assert(waiting.round_min <= storage.swept);
 }
 
 /// A step-down: every pending read moves to the failed part of `out`, `len` becomes zero, and
@@ -201,6 +241,7 @@ pub fn check_invariants(node: *const Node) InvariantError!void {
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const leader_module = @import("leader.zig");
 const membership = @import("membership.zig");
 const node_init = @import("node_init.zig");
 const node_module = @import("node.zig");

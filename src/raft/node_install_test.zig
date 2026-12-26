@@ -246,7 +246,7 @@ test "install leader: a peer rejected below the base gets one send_snapshot and 
     try testing.expectEqual(@as(u32, 1), p.inflight_count);
 }
 
-test "install leader: one send_snapshot per round timeout, none on the ticks between" {
+test "install leader: one send_snapshot per round timeout, mere heartbeats between" {
     var rig: Rig = undefined;
     try compacted(&rig);
     defer rig.deinit(testing.allocator);
@@ -256,18 +256,49 @@ test "install leader: one send_snapshot per round timeout, none on the ticks bet
     try testing.expectEqual(@as(u32, 1), snapshots_to(first, 2));
 
     var total: u32 = 0;
-    for (1..10) |_| { // election_ticks = 10: the round is younger than a timeout.
+    const alive = fixtures.append_response(3, 1, 2);
+    for (1..10) |t| { // election_ticks = 10: the round is younger than a timeout.
         const effects = try rig.node.step(.tick);
         total += snapshots_to(effects, 2);
-        try testing.expectEqual(@as(u32, 0), appends_to(effects, 2));
+        // The peer still hears from its leader, or it would call an election meanwhile.
+        const beat = t % rig.node.config.heartbeat_ticks == 0;
+        try testing.expectEqual(@as(u32, @intFromBool(beat)), appends_to(effects, 2));
+        if (beat) {
+            const request = try fixtures.append_to(effects, 2);
+            try testing.expectEqual(rig.node.log.base.index, request.prev_log_index);
+            try testing.expectEqual(@as(usize, 0), request.entries.len);
+        }
         try rig.node.check_invariants();
+        _ = try recv(&rig, alive); // Node 3 answers, so the leader stays.
     }
     try testing.expectEqual(@as(u32, 0), total);
 
     const expired = try rig.node.step(.tick); // Tick 10: the round times out, one resend.
     try testing.expectEqual(@as(u32, 1), snapshots_to(expired, 2));
-    for (1..10) |_| total += snapshots_to(try rig.node.step(.tick), 2);
+    for (1..10) |_| {
+        _ = try recv(&rig, alive);
+        total += snapshots_to(try rig.node.step(.tick), 2);
+    }
     try testing.expectEqual(@as(u32, 0), total);
+}
+
+test "install leader: a snapshot resent on a heartbeat tick is all that the peer gets then" {
+    var rig: Rig = undefined;
+    try compacted(&rig);
+    defer rig.deinit(testing.allocator);
+    const won = try lead(&rig);
+    const round = (try fixtures.append_to(won, 2)).round;
+    const alive = fixtures.append_response(3, 1, 2);
+    for (0..2) |_| _ = try rig.node.step(.tick);
+    _ = try recv(&rig, rejected_from(2, round)); // Sent at tick 2, so again at 12: a heartbeat.
+    for (2..11) |_| {
+        const effects = try rig.node.step(.tick);
+        try testing.expectEqual(@as(u32, 0), snapshots_to(effects, 2));
+        _ = try recv(&rig, alive);
+    }
+    const effects = try rig.node.step(.tick);
+    try testing.expectEqual(@as(u32, 1), snapshots_to(effects, 2));
+    try testing.expectEqual(@as(u32, 0), appends_to(effects, 2));
 }
 
 test "install leader: the matching response probes from match + 1 and then commits" {
@@ -827,6 +858,8 @@ test "install cluster: an ack after the leader compacted past it triggers a seco
     while (fixtures.leader_progress(leader)[1].state != .snapshot) : (guard += 1) {
         try testing.expect(guard < 40);
         try c.settle(0, try leader.step(.tick));
+        const term_now = @backingInt(leader.status().term);
+        _ = try leader.step(.{ .message = &fixtures.append_response(2, 1, term_now) });
     }
     const sent = fixtures.leader_progress(leader)[1].next;
     c.cut[2] = true; // The ack of the snapshot in flight will be lost, and sent late by hand.

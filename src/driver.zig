@@ -199,22 +199,33 @@ pub const Driver = struct {
         assert(!driver.stopped);
     }
 
+    /// Where a proposal stands in the log. It is committed once an entry of this term is applied at
+    /// this index, and lost for good once one of another term is. While neither has happened and
+    /// this node leads at this term it is on its way. If the node stops leading (`status()` after
+    /// any call), nobody can say any more: whoever waits has to be told that it may or may not have
+    /// been done.
+    pub const Proposed = struct { index: types.Index, term: types.Term };
+
     /// Proposes `data` to the node (leader only) and executes the effects.
     /// Precondition: not stopped.
     pub fn propose(
         driver: *Driver,
         io: Io,
         data: []const u8,
-    ) (raft.ProposeError || Fault)!void {
+    ) (raft.ProposeError || Fault)!Proposed {
         _ = io;
         assert(!driver.stopped);
         driver.reads_done_len = 0;
+        const before = driver.node.status();
         const effects = driver.node.step(.{ .propose = data }) catch |err| {
             // A propose input cannot produce a message error, so the cast only narrows.
             return @errorCast(err);
         };
+        const index: types.Index = @fromBackingInt(@intCast(@backingInt(before.last_index) + 1));
         try driver.execute(effects);
         assert(!driver.stopped);
+        assert(driver.node.status().last_index.order(index) != .lt);
+        return .{ .index = index, .term = before.term };
     }
 
     /// Starts the change of the cluster to `target` (leader only, voters and learners, settled) and

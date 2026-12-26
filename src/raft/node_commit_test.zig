@@ -770,6 +770,7 @@ fn run_model(seed: u64) !void {
             },
             else => {
                 ref.pending_len = 0; // Ticks may time rounds out: forget them, never ack them.
+                _ = try recv(&h, fixtures.append_response(2, 1, 3)); // The leader stays.
                 try ref.observe(try tick(&h));
             },
         }

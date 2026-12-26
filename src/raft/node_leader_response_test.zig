@@ -571,12 +571,12 @@ test "response: a probe rejection at or below match is dropped from the window a
         try testing.expect(ticks < 2 * config.election_ticks);
         var buffer: [4]AppendRequest = undefined;
         const requests = try appends(try tick(&rig), &buffer);
-        if (peers(&rig)[0].state != .probe) continue;
-        for (requests) |request| {
+        if (peers(&rig)[0].state == .probe) for (requests) |request| {
             if (request.header.to != node_id(2)) continue;
             try testing.expectEqual(idx(1), request.prev_log_index);
             probe = request.round;
-        }
+        };
+        _ = try recv(&rig, fixtures.append_response(3, 1, 1)); // Node 3 keeps the leader in.
     }
     var slot = peers(&rig)[0];
     try testing.expectEqual(@as(u32, 1), slot.inflight_count);
@@ -671,8 +671,10 @@ test "response: a replicating peer keeps the election_ticks timeout for its hear
     const r2 = try round_to(try elect(&rig), 2);
     _ = try recv(&rig, accepted(2, r2, 1, 1));
 
+    const alive = fixtures.append_response(3, 1, 1); // Node 3 answers, so the leader stays.
     for (1..config.election_ticks) |t| {
         _ = try tick(&rig);
+        _ = try recv(&rig, alive);
         const slot = peers(&rig)[0];
         try testing.expectEqual(progress_module.State.replicate, slot.state);
         const beats: u32 = @intCast(t / config.heartbeat_ticks);

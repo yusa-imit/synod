@@ -351,6 +351,7 @@ test "election: a leader does not campaign again however many ticks pass" {
         const effects = try tick(&rig);
         try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .save_hard_state));
         try testing.expectEqual(@as(u32, 0), count_sends(effects, .request_vote));
+        _ = try rig.receive(&fixtures.append_response(2, 1, 4)); // A quorum answers.
         try expect_status(&rig, .{ .role = .leader, .term = 4, .vote = 1, .leader = 1 });
     }
 }

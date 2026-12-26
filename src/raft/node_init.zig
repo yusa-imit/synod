@@ -145,7 +145,7 @@ pub fn init_bytes_max(config: *const Config) u64 {
         alloc_bytes_max(leader_module.Round, rounds_capacity(config)) +
         alloc_bytes_max(read_module.Pending, config.reads_max) +
         alloc_bytes_max(Read, 2 * @as(u64, config.reads_max)) +
-        alloc_bytes_max(u64, progress_capacity(config));
+        2 * alloc_bytes_max(u64, progress_capacity(config));
     assert(result >= config.log_bytes_max);
     assert(result >= @as(u64, config.log_entries_max) * @sizeOf(Entry));
     return result;

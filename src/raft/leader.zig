@@ -28,6 +28,17 @@
 //! leader tick; a proposal sends at once to each peer that can send. Round ids are issued from
 //! `Rounds.id_next`, which only grows (a stale id from an earlier leadership never matches).
 //!
+//! Contact: a peer whose window is full, or that is being sent a snapshot, gets no round, yet it
+//! has to hear from its leader or it would call an election, and the leader has to hear from it.
+//! So on a heartbeat it gets an empty `append_entries` with a round id that leaves no record
+//! (`send_contact`). Its answer is nothing but a sign of life.
+//!
+//! Quorum (thesis §6.2): `Rounds.heard` has the leader tick at which each peer last answered at
+//! our term, whatever it answered. A leader that has not heard from a quorum for `election_ticks`
+//! steps down (`is_cut_off`, asked on every tick), for the others may have elected another one by
+//! now. It would otherwise take writes that it can never commit, for as long as the cut lasts, and
+//! refuse its pre-vote to a node that could lead.
+//!
 //! Invariants: `progress_len` is zero unless the node leads and then equals the number of
 //! distinct nodes other than the leader (`peers[slot]` names the node of `progress[slot]`): the
 //! voters, the outgoing-only voters, then the learners, which replicate but never count toward a
@@ -57,6 +68,9 @@ pub const Round = struct {
 /// The leader's round bookkeeping. `records` holds `inflight_max` records per progress slot.
 pub const Rounds = struct {
     records: []Round,
+    /// Per progress slot, `ticks` when the peer last answered at our term; when it became a peer
+    /// if it has not answered yet.
+    heard: []u64,
     /// The id of the next round; starts at 1 (0 is never issued) and only grows.
     id_next: u64,
     /// Leader ticks since the election step, which is tick 0.
@@ -89,16 +103,20 @@ pub const Storage = struct {
         const records = try gpa.alloc(Round, records_count);
         errdefer gpa.free(records);
 
+        const heard = try gpa.alloc(u64, progress_count);
+        errdefer gpa.free(heard);
+
         const reads = try read_module.Storage.init(gpa, config);
         errdefer reads.deinit(gpa);
 
         @memset(progress, Progress.init(.zero, config.inflight_max));
         @memset(peers, .none);
         @memset(records, Round.empty);
+        @memset(heard, 0);
         return .{
             .progress = progress,
             .peers = peers,
-            .rounds = .{ .records = records, .id_next = 1, .ticks = 0 },
+            .rounds = .{ .records = records, .heard = heard, .id_next = 1, .ticks = 0 },
             .reads = reads,
         };
     }
@@ -108,6 +126,7 @@ pub const Storage = struct {
         assert(storage.progress.len > 0);
         assert(storage.rounds.records.len >= storage.progress.len);
         storage.reads.deinit(gpa);
+        gpa.free(storage.rounds.heard);
         gpa.free(storage.rounds.records);
         gpa.free(storage.peers);
         gpa.free(storage.progress);
@@ -132,6 +151,7 @@ pub fn start(node: *Node, last_before: Index) void {
     peers_fill(node);
     node.progress_len = peers;
     node.rounds.ticks = 0;
+    @memset(node.rounds.heard, 0); // A quorum has just voted for us.
     read_module.leader_start(node);
 
     // The winning step also needs one slot for `leader_changed` (ADR-007 effect capacity).
@@ -146,6 +166,37 @@ pub fn reset(node: *Node) void {
     read_module.fail_all(node); // Every pending read fails with the leadership (ADR-009).
     node.progress_len = 0;
     assert(node.progress_len == 0);
+}
+
+/// Stops leading at the same term: follower of nobody, with a fresh election timer. Pending reads
+/// fail with it, and proposals that are not committed may or may not be some day.
+pub fn step_down(node: *Node) void {
+    assert(node.role == .leader);
+    assert(node.effects_len < node.effects.len);
+    node.role = .follower;
+    node.leader = .none;
+    reset(node);
+    node.election_reset();
+    node.emit(.{ .leader_changed = .none });
+    assert(node.role == .follower);
+    assert(node.progress_len == 0);
+}
+
+/// Whether the peers that answered within the last `election_ticks` leader ticks, plus self, are no
+/// quorum. A peer that has just been added counts as if it had answered.
+pub fn is_cut_off(node: *const Node) bool {
+    assert(node.role == .leader);
+    assert(node.progress_len < membership.nodes_max);
+    var ids: [membership.nodes_max]NodeId = undefined;
+    ids[0] = node.config.id;
+    var count: u32 = 1;
+    for (node.peers[0..node.progress_len], node.rounds.heard[0..node.progress_len]) |peer, heard| {
+        assert(heard <= node.rounds.ticks);
+        if (node.rounds.ticks - heard >= node.config.election_ticks) continue;
+        ids[count] = peer;
+        count += 1;
+    }
+    return !membership.quorum_reached(&node.configuration, ids[0..count]);
 }
 
 /// Sends `append_entries` to every peer whose window has room: the batch from the peer's
@@ -192,7 +243,10 @@ pub fn step_response(node: *Node, reply: *const AppendResponse) void {
     const slot = slot_of(node, peer) orelse return;
     // A response at our term proves the peer still follows us, whatever its outcome; a round
     // never issued is peer data gone wrong and proves nothing (ReadIndex, `read.zig`).
-    if (reply.round < node.rounds.id_next) read_module.ack(node, slot, reply.round);
+    if (reply.round < node.rounds.id_next) {
+        node.rounds.heard[slot] = node.rounds.ticks;
+        read_module.ack(node, slot, reply.round);
+    }
     const p = &node.progress[slot];
     if (p.state == .snapshot) return; // The one round in flight is an install, not an append.
     const at = live_record(node, slot, reply.round) orelse return;
@@ -241,6 +295,7 @@ pub fn step_snapshot_response(node: *Node, reply: *const SnapshotResponse) void 
 
     const peer = reply.header.from;
     const slot = slot_of(node, peer) orelse return;
+    node.rounds.heard[slot] = node.rounds.ticks;
     const p = &node.progress[slot];
     if (!p.on_snapshot_acked(reply.match_index)) return;
 
@@ -309,8 +364,23 @@ pub fn tick(node: *Node) void {
 
     node.rounds.ticks += 1;
     for (0..node.progress_len) |slot| round_expire(node, @intCast(slot));
-    if (@mod(node.rounds.ticks, node.config.heartbeat_ticks) == 0) send_all(node);
+    if (@mod(node.rounds.ticks, node.config.heartbeat_ticks) == 0) heartbeat(node);
     assert(node.effects_len <= node.progress_len + 2);
+}
+
+/// One message to every peer: a round if its window has room, else mere contact, unless a snapshot
+/// has just gone out to it again (`round_expire`).
+fn heartbeat(node: *Node) void {
+    assert(node.progress_len == peers_count(node));
+    read_module.on_sweep(node); // The answers confirm every read that waits.
+    for (0..node.progress_len) |at| {
+        const slot: u32 = @intCast(at);
+        if (node.progress[slot].can_send()) {
+            send_slot(node, slot, peer_of(node, slot));
+        } else if (node.rounds.records[records_base(node, slot)].sent_tick != node.rounds.ticks) {
+            send_contact(node, slot);
+        }
+    }
 }
 
 /// Returns the first violated leader invariant: progress held off the leader or not one slot
@@ -402,6 +472,36 @@ fn send_slot(node: *Node, slot: u32, peer: NodeId) void {
     p.on_send(@fromBackingInt(@intCast(stop)));
 }
 
+/// Mere contact to every peer, whatever its window (`read.zig`).
+pub fn contact_all(node: *Node) void {
+    assert(node.role == .leader);
+    assert(node.progress_len == peers_count(node));
+    for (0..node.progress_len) |slot| send_contact(node, @intCast(slot));
+}
+
+/// Sends the peer of `slot` an empty `append_entries` whose round has no record. It claims no more
+/// than the peer is known to hold, or the entry at our log base if that is not in our log any more.
+fn send_contact(node: *Node, slot: u32) void {
+    assert(slot < node.progress_len);
+    const base = node.log.base;
+    const match = node.progress[slot].match;
+    const prev = if (match.order(base.index) == .gt) match else base.index;
+    const prev_term = node.log.term_at(prev) catch |err| switch (err) {
+        error.LogCompacted => unreachable, // `prev >= base.index`.
+    };
+    const round = node.rounds.id_next;
+    assert(round < std.math.maxInt(u64));
+    node.rounds.id_next = round + 1;
+    node.emit(.{ .send = .{ .append_entries = .{
+        .header = node.header_to(peer_of(node, slot)),
+        .prev_log_index = prev,
+        .prev_log_term = prev_term,
+        .leader_commit = node.commit_index,
+        .round = round,
+        .entries = &.{},
+    } } });
+}
+
 /// Times out `slot`'s window when its oldest live round is old enough: `election_ticks`, or
 /// `heartbeat_ticks` while probing (a lost probe must not silence the peer for a whole timeout).
 fn round_expire(node: *Node, slot: u32) void {
@@ -473,6 +573,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const commit_module = @import("commit.zig");
 const election = @import("election.zig");
+const membership = @import("membership.zig");
 const node_init = @import("node_init.zig");
 const node_module = @import("node.zig");
 const progress_module = @import("progress.zig");

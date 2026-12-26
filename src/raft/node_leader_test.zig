@@ -545,7 +545,7 @@ test "leader: tick heartbeats every sendable peer each heartbeat_ticks, silent b
     for (try peers(&rig, 2)) |slot| try testing.expectEqual(@as(u32, 2), slot.inflight_count);
 }
 
-test "leader: a heartbeat skips a peer whose window is full" {
+test "leader: a heartbeat to a peer whose window is full is empty and leaves no record" {
     var rig: Rig = undefined;
     try rig.init_fixed(testing.allocator, config, &fresh, low);
     defer rig.deinit(testing.allocator);
@@ -556,7 +556,75 @@ test "leader: a heartbeat skips a peer whose window is full" {
     var buffer: [4]AppendRequest = undefined;
     for (0..2) |_| _ = try tick(&rig);
     const requests = try appends(try tick(&rig), &buffer);
-    try expect_targets(requests, &.{2});
+    try expect_targets(requests, &.{ 2, 3 });
+    try expect_request(try request_to(requests, 3), .{
+        .to = 3,
+        .term = 1,
+        .prev = 1, // What node 3 is known to hold.
+        .prev_term = 1,
+        .commit = 1,
+        .entries = &.{},
+    });
+    const before = (try peers(&rig, 2))[1];
+    try testing.expectEqual(window, before.inflight_count);
+    // Its answer proves that node 3 is there and nothing else, whatever it says.
+    const contact = try request_to(requests, 3);
+    const effects = try fixtures.accept(&rig, contact);
+    try testing.expectEqual(@as(usize, 0), effects.items.len);
+    try testing.expectEqual(before, (try peers(&rig, 2))[1]);
+    try testing.expectEqual(rig.node.rounds.ticks, rig.node.rounds.heard[1]);
+}
+
+test "leader: one that hears from no quorum for election_ticks steps down at its term" {
+    var rig: Rig = undefined;
+    var five = config;
+    five.voters_max = 5;
+    try rig.init_fixed(testing.allocator, five, &fresh5, low);
+    defer rig.deinit(testing.allocator);
+    const votes = [_]u64{ 2, 3 };
+    _ = try fixtures.elect_checked(&rig, &votes);
+    // Two of four answer once each: with the leader that is a quorum, until one is silent.
+    for (0..5) |_| _ = try tick(&rig);
+    _ = try recv(&rig, fixtures.append_response(2, 1, 1));
+    _ = try recv(&rig, fixtures.append_response(3, 1, 1));
+    for (0..config.election_ticks) |_| {
+        _ = try tick(&rig);
+        _ = try recv(&rig, fixtures.append_response(3, 1, 1));
+        try testing.expectEqual(node_module.Role.leader, rig.node.status().role);
+    }
+    const effects = try tick(&rig);
+    try testing.expectEqual(@as(usize, 1), effects.items.len);
+    try testing.expectEqual(types.NodeId.none, effects.items[0].leader_changed);
+    try testing.expectEqual(node_module.Role.follower, rig.node.status().role);
+    try testing.expectEqual(term(1), rig.node.status().term); // Nothing to persist.
+    try testing.expectEqual(node_id(1), rig.node.status().vote);
+    try rig.node.check_invariants();
+    try testing.expectError(error.ProposeNotLeader, rig.node.step(.{ .propose = "x" }));
+
+    // It gives its vote again: the others can elect a leader without waiting for it.
+    const asked = try recv(&rig, fixtures.pre_vote_at(2, 1, 2, 1, 1));
+    try fixtures.expect_pre_vote_reply(asked, 2, 2, true);
+}
+
+test "leader: a learner that answers does not keep the leader in office" {
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, config, &with_learner, low);
+    defer rig.deinit(testing.allocator);
+    _ = try elect(&rig, 3);
+    for (0..config.election_ticks) |_| {
+        _ = try tick(&rig);
+        _ = try recv(&rig, fixtures.append_response(4, 1, 1));
+    }
+    _ = try tick(&rig);
+    try testing.expectEqual(node_module.Role.follower, rig.node.status().role);
+}
+
+test "leader: a lone voter leads for good" {
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, config, &lone, low);
+    defer rig.deinit(testing.allocator);
+    for (0..5 * config.election_ticks) |_| _ = try tick(&rig);
+    try testing.expectEqual(node_module.Role.leader, rig.node.status().role);
 }
 
 test "leader: an unanswered round times out and the next heartbeat resends from match plus one" {
@@ -566,10 +634,10 @@ test "leader: an unanswered round times out and the next heartbeat resends from 
     const won = try elect(&rig, 3);
 
     var buffer: [4]AppendRequest = undefined;
-    var rounds: [9]u64 = undefined; // One round id per heartbeat: ticks 0, 3, ..., 24.
+    var rounds: [4]u64 = undefined; // One round id per heartbeat: ticks 0, 3, 6 and 9.
     rounds[0] = (try request_to(try appends(won, &buffer), 2)).round;
     const want = [_]Entry{fixtures.entry(1, 1, "")};
-    for (1..25) |t| {
+    for (1..config.election_ticks) |t| {
         const requests = try appends(try tick(&rig), &buffer);
         if (t % config.heartbeat_ticks != 0) { // A probe round is still live: silent.
             try testing.expectEqual(@as(usize, 0), requests.len);
@@ -824,6 +892,7 @@ test "leader: election, proposals and ticks allocate nothing after init" {
     for (0..40) |i| {
         if (i % 3 == 0) _ = propose(&rig, "x") catch {};
         _ = try tick(&rig);
+        _ = try recv(&rig, fixtures.append_response(2, 1, 1));
     }
     try testing.expectEqual(after_init, failing.alloc_index);
     try testing.expectEqual(bytes_after_init, failing.allocated_bytes);
@@ -837,7 +906,8 @@ const ProbeRef = struct { last_tick: u32 = 0, resends: u32 = 0 };
 /// Reference for peers that never answer: a probing peer's `next` stays `match + 1 = 1`, so every
 /// send is the log prefix from index 1 (capped). A probe round lives `heartbeat_ticks` ticks
 /// from its send; both peers share one schedule, and a step sends to both exactly when that
-/// round is dead (and, on a tick, only on a heartbeat tick).
+/// round is dead (and, on a tick, only on a heartbeat tick). The leader steps down after
+/// `election_ticks`, which ends the model.
 fn check_probe_sends(rig: *Rig, effects: Effects, ref: *ProbeRef, now: u32, beat: bool) !void {
     var buffer: [4]AppendRequest = undefined;
     const requests = try appends(effects, &buffer);
@@ -868,6 +938,11 @@ fn run_probe_model(seed: u64) !void {
     for (0..120) |_| {
         if (random.boolean()) {
             now += 1;
+            if (now > config.election_ticks) {
+                _ = try tick(&rig);
+                try testing.expect(rig.node.status().role == .follower);
+                break;
+            }
             const beat = now % config.heartbeat_ticks == 0;
             try check_probe_sends(&rig, try tick(&rig), &ref, now, beat);
         } else if (propose(&rig, "x")) |effects| {
@@ -907,10 +982,16 @@ fn check_replicate_sends(
     beat: bool,
 ) !void {
     if (beat) try check_probe_three(rig, requests);
-    const want_len: usize = @as(usize, @intFromBool(expect_send)) + @intFromBool(beat);
+    // On a heartbeat a full window gets an empty request, which takes no place in it.
+    const contact = beat and !expect_send;
+    const want_len: usize = @as(usize, @intFromBool(expect_send or contact)) + @intFromBool(beat);
     try testing.expectEqual(want_len, requests.len);
-    if (!expect_send) return;
+    if (!expect_send and !contact) return;
     const request = try request_to(requests, 2);
+    if (contact) {
+        try testing.expectEqual(idx(1), request.prev_log_index);
+        return testing.expectEqual(@as(usize, 0), request.entries.len);
+    }
     const log = rig.node.entries();
     const last = log.len;
     const stop = @min(last, ref.next - 1 + batch_max);
