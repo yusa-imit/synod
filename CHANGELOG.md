@@ -48,6 +48,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `synod.wire` turns a message into bytes and back, with a version and a checksum
+  (`docs/adr/0011-messages-on-a-wire.md`). Whatever the bytes are, `decode` returns a message or an
+  error and reads nothing outside them.
 - `synod_strata.DiskLog` keeps votes, log and snapshot on a disk, in the write-ahead log of
   strata. It is a module of its own: a program that uses it adds the import of strata
   (`docs/adr/0010-strata-disk-log.md`), and `synod` still depends on nothing.
