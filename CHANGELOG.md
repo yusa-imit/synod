@@ -48,6 +48,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `synod.host.Host` runs a node in a task of its own for all tasks of a program: `append` a record,
+  `wait` until a majority has it, `read_barrier` before a read. What is appended while the disk is
+  busy goes down together (`docs/adr/0012-host.md`).
+- `examples/journal.zig`, a journal on three machines, and `zig build test-kill`, which kills the
+  leader of three processes 100 times while clients write. CI runs it for every change.
 - `synod.tcp.Transport` sends messages to other machines over TCP. `send` never waits, a connection
   that has ended or fallen silent is made again, and bytes that are no messages end their connection
   and nothing else (`docs/adr/0011-messages-on-a-wire.md`).
