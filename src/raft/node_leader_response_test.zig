@@ -9,8 +9,8 @@
 //! read from the sent messages; the one implementation fact assumed is the documented record
 //! layout of `leader.zig`: a slot's live records are the first `inflight_count` entries of its
 //! `inflight_max` records, oldest first, so slot 0 (node 2) starts at `rounds.records[0]`.
-//! Timing contract added by this item: a probing peer's oldest round times out after
-//! `heartbeat_ticks` leader ticks, a replicating peer's after `election_ticks`.
+//! Timing contract added by this item: a probing peer is asked again after `heartbeat_ticks` leader
+//! ticks, and a replicating peer's oldest round times out after `election_ticks`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -612,24 +612,55 @@ test "response: a probe rejection at or below match is dropped from the window a
 
 // ---- timeouts -------------------------------------------------------------------------------
 
-test "response: an answer to a timed-out round never touches the new window" {
+test "response: the answer to a probe counts however late it comes" {
     var rig: Rig = undefined;
     try rig.init_fixed(testing.allocator, config, &fresh, low);
     defer rig.deinit(testing.allocator);
-    const old = try round_to(try elect(&rig), 2);
+    const round = try round_to(try elect(&rig), 2);
 
-    _ = try tick(&rig);
-    _ = try tick(&rig);
-    const resent = try tick(&rig); // Probe round unanswered for heartbeat_ticks: probed again.
-    const fresh_round = try round_to(resent, 2);
-    try testing.expect(fresh_round != old);
-
-    try expect_dropped(&rig, accepted(2, old, 1, 1));
-    try expect_dropped(&rig, rejected(2, old, 1, 0, 0));
+    // The way there and back takes longer than a heartbeat, and longer than two of them.
+    for (0..2 * config.heartbeat_ticks + 1) |_| _ = try tick(&rig);
     try testing.expectEqual(@as(u32, 1), peers(&rig)[0].inflight_count);
-    try expect_no_sends(try recv(&rig, accepted(2, fresh_round, 1, 1)));
+    try expect_no_sends(try recv(&rig, accepted(2, round, 1, 1)));
     try testing.expectEqual(idx(1), peers(&rig)[0].match);
     try testing.expectEqual(progress_module.State.replicate, peers(&rig)[0].state);
+    try testing.expectEqual(@as(u32, 0), peers(&rig)[0].inflight_count);
+    // The rounds sent meanwhile are answered as well. That is no news.
+    for (round + 1..rig.node.rounds.id_next) |later| {
+        try expect_dropped(&rig, accepted(2, later, 1, 0));
+    }
+}
+
+test "response: a late rejection of a probe backs next up and resends at once" {
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, config, &logged, low);
+    defer rig.deinit(testing.allocator);
+    const at = @backingInt(rig.node.status().term) + 1;
+    const round = try round_to(try elect(&rig), 2);
+    try testing.expectEqual(idx(4), peers(&rig)[0].next);
+
+    for (0..config.heartbeat_ticks + 1) |_| _ = try tick(&rig);
+    const request = try sole_append(try recv(&rig, rejected(2, round, at, 2, 1)), 2);
+    try testing.expect(request.round != round); // Another question.
+    try testing.expectEqual(idx(1), request.prev_log_index);
+    try testing.expectEqual(@as(usize, 3), request.entries.len);
+    // The same answer to the rounds sent before says nothing about this one.
+    for (round..request.round) |earlier| {
+        try expect_dropped(&rig, rejected(2, earlier, at, 2, 1));
+    }
+}
+
+test "response: an answer to a timed-out round of a pipelining peer touches nothing" {
+    var rig: Rig = undefined;
+    const sent = try pipeline(&rig);
+    defer rig.deinit(testing.allocator);
+    for (0..config.election_ticks + config.heartbeat_ticks) |_| {
+        _ = try tick(&rig);
+        _ = try recv(&rig, fixtures.append_response(3, 1, 1)); // Node 3 keeps the leader in.
+    }
+    try testing.expectEqual(progress_module.State.probe, peers(&rig)[0].state);
+    try expect_dropped(&rig, accepted(2, sent.a2, 1, 2));
+    try expect_dropped(&rig, rejected(2, sent.b2, 1, 0, 0));
 }
 
 test "response: a probing peer whose round was lost is re-probed within heartbeat_ticks" {
@@ -652,15 +683,19 @@ test "response: a probing peer whose round was lost is re-probed within heartbea
             for (requests) |request| try testing.expect(request.header.to != node_id(3));
             continue;
         }
+        // The same question once more, without the entries that would make it slow.
         const request = try request_to(requests, 3);
-        try testing.expect(request.round != last); // A new round every time, never a reused id.
-        try testing.expectEqual(idx(0), request.prev_log_index);
-        try testing.expectEqual(@as(usize, 1), request.entries.len);
+        try testing.expect(request.round > last); // A new round every time, never a reused id.
         last = request.round;
+        try testing.expectEqual(idx(0), request.prev_log_index);
+        try testing.expectEqual(@as(usize, 0), request.entries.len);
     }
     try testing.expectEqual(Role.leader, rig.node.status().role);
-    try expect_dropped(&rig, accepted(3, lost, 1, 1)); // The first round's late answer.
-    try expect_none(try recv(&rig, accepted(3, last, 1, 1)));
+    // Only the last one has arrived. What the first one had goes out now.
+    const request = try sole_append(try recv(&rig, accepted(3, last, 1, 0)), 3);
+    try testing.expectEqual(idx(0), request.prev_log_index);
+    try testing.expectEqual(@as(usize, 1), request.entries.len);
+    try expect_none(try recv(&rig, accepted(3, request.round, 1, 1)));
     try testing.expectEqual(idx(1), peers(&rig)[1].match);
 }
 

@@ -28,6 +28,10 @@ All notable changes to this project are documented in this file. Format follows
   election timeout (thesis §6.2).
 - A peer whose window was full, or that was being sent a snapshot, heard nothing from its leader
   meanwhile and could call an election. It gets heartbeats now.
+- A leader whose messages took longer than a heartbeat to come back never got further than its
+  election: it asked a peer where to go on, asked again on the next heartbeat, and threw away the
+  answer to the first question. No entry of its term was committed. The answer to any of these
+  counts now, and only the first one carries entries.
 - A ReadIndex read waited for the next heartbeat. It asks the quorum at once and takes one round
   trip, two at most when many come together.
 
