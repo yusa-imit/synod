@@ -59,6 +59,8 @@ pub const Effect = contract.Effect;
 pub const Effects = contract.Effects;
 pub const Role = contract.Role;
 pub const Status = contract.Status;
+pub const Peer = contract.Peer;
+pub const peers_max = contract.peers_max;
 pub const InitError = contract.InitError;
 pub const ReceiveError = contract.ReceiveError;
 pub const ProposeError = contract.ProposeError;
@@ -247,6 +249,10 @@ pub const Node = struct {
                 read_module.ask_if_due(node);
             },
             .tick => node.step_tick(),
+            .resign => {
+                node.effects_len = 0;
+                if (node.role == .leader) leader_module.step_down(node);
+            },
             .propose => |data| try node.step_propose(data),
             .conf_change => |target| try reconfigure.step_conf_change(node, target),
             .read_index => |ctx| {
@@ -290,6 +296,18 @@ pub const Node = struct {
             .configuration_index = node.configuration_index,
             .reads_pending = node.reads.len,
         };
+    }
+
+    /// The nodes that a leader has replication state for, in no order; none on any other node.
+    /// `peers_max` of `out` are enough.
+    pub fn peers_progress(node: *const Node, out: *[peers_max]Peer) []Peer {
+        for (0..node.progress_len, out[0..node.progress_len]) |slot, *peer| peer.* = .{
+            .id = node.peers[slot],
+            .matched = node.progress[slot].match,
+            .silent_ticks = node.rounds.ticks - node.rounds.heard[slot],
+        };
+        assert(node.role == .leader or node.progress_len == 0);
+        return out[0..node.progress_len];
     }
 
     /// The snapshot that the node waits for, or null: the last `snapshot_due`, until it is saved,

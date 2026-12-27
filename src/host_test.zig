@@ -664,14 +664,36 @@ fn append_failure_run(can_say_what: bool) !void {
     try testing.expectEqual(len, seat.journal.numbers.items.len);
     try table.check();
 
-    // While it leads nothing can undo it.
+    // While it leads only another leader can undo it, so it resigns.
     const now = for (&table.seats) |*other| {
         if (other.host.leads()) break other;
     } else unreachable;
-    const long: [151]u8 = @splat(1);
-    try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
+    const term = now.host.status.term;
+    try Journal.apply(&now.journal, "87654321");
+    if (can_say_what) {
+        const long: [151]u8 = @splat(1);
+        try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
+    } else now.host.append_failed();
+    // At once: nobody may see what is not there for good, or build on it.
+    try testing.expect(!now.host.leads());
+    try testing.expectEqual(.not_leader, now.host.admission());
+    try testing.expectError(error.NotLeader, now.host.append_now("12345678"));
+    try testing.expectError(error.NotLeader, now.host.position_now());
     table.now_ms_ += 20;
-    try testing.expectError(error.StateMachineFailed, now.host.turn());
+    try now.host.turn();
+    try testing.expectEqual(.follower, now.host.status.node.role);
+    try table.settle();
+    try testing.expect(now.host.status.node.term.order(term) == .gt);
+    try testing.expectEqual(len, now.journal.numbers.items.len);
+    try table.check();
+
+    // One that did it without leave can never be put right.
+    const other = for (&table.seats) |*other| {
+        if (!other.host.leads()) break other;
+    } else unreachable;
+    try testing.expectEqual(null, other.host.ahead_term);
+    other.host.append_failed();
+    try testing.expectError(error.StateMachineFailed, other.host.turn());
 }
 
 /// An application and a transport for which a snapshot takes for ever, and that do not say so when

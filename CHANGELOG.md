@@ -51,7 +51,10 @@ All notable changes to this project are documented in this file. Format follows
 - `Options.ahead` of the host is for an application that does something first and appends what it has
   changed then, as a database has to: `admission`, `append_now`, `position_now`. If a later leader
   does not have it, the host starts the application again from the last snapshot and the log
-  (`docs/adr/0013-ahead-and-files.md`).
+  (`docs/adr/0013-ahead-and-files.md`). A leader whose application did something and could not
+  append it resigns (`Driver.resign`, `Host.append_failed`).
+- `Host.leadership` says who leads, `leadership_wait` waits until that changes, and `peers_progress`
+  says how far the other nodes are.
 - Snapshots of an application are files, as long as they need to be. One is written while the node
   goes on, and sent to a node that is behind over a connection of its own
   (`interfaces.FileTransport`, `tcp.Transport.file_send`).

@@ -258,6 +258,18 @@ pub const Driver = struct {
         assert(!driver.stopped);
     }
 
+    /// Stops leading, if this node does, because its state machine has what no log has. Another
+    /// node leads next, or this one again at a later term. Precondition: not stopped.
+    pub fn resign(driver: *Driver, io: Io) Fault!void {
+        _ = io;
+        assert(!driver.stopped);
+        driver.reads_done_len = 0;
+        const effects = driver.node.step(.resign) catch unreachable; // proof: it carries nothing
+        // that could be wrong.
+        try driver.execute(effects);
+        assert(driver.node.status().role != .leader);
+    }
+
     /// Registers a ReadIndex read (leader only) and executes the effects. The read completes in
     /// a later call, visible through `reads_done` (`ready` or `failed`). Precondition: not
     /// stopped. A refused read returns its error and records nothing.

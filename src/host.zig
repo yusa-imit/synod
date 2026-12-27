@@ -164,7 +164,10 @@ pub const Host = struct {
     errand_ready: Io.Condition,
     phase: enum { running, stopping, stopped },
     status: Status,
-    /// `status.ready`, for `leads`.
+    /// While this node leads: how far the others are.
+    peers: [raft.peers_max]raft.Peer,
+    peers_len: usize,
+    /// `status.ready` without `astray`, for `leads`.
     ready: std.atomic.Value(bool),
     /// What gathers for the next entries.
     gathered: std.ArrayList(u8),
@@ -319,6 +322,8 @@ pub const Host = struct {
             .job_ready = .init,
             .errand_ready = .init,
             .phase = .running,
+            .peers = undefined,
+            .peers_len = 0,
             .status = .{
                 .node = undefined,
                 .ready = false,
@@ -430,7 +435,8 @@ pub const Host = struct {
 
     fn leadership_locked(host: *const Host) Leadership {
         const node = &host.status.node;
-        return .{ .term = node.term, .leader = node.leader, .ready = host.status.ready };
+        const ready = host.status.ready and !host.astray;
+        return .{ .term = node.term, .leader = node.leader, .ready = ready };
     }
 
     /// Waits until it is not as it was in `seen`, and returns how it is then.
@@ -487,27 +493,35 @@ pub const Host = struct {
     pub const AppendNowError = error{ NotLeader, RecordTooLong, HostStopped, OutOfMemory };
 
     /// As `append`, but it never waits, however much has gathered (`room_wait`). An application
-    /// that is ahead calls it with its lock held, right after it did what `record` says. After
-    /// `NotLeader` that is not in the log, and will be undone. Any other error ends `run`, because
-    /// a leader cannot undo.
+    /// that is ahead calls it with its lock held, right after it did what `record` says. An error
+    /// means that this is not in the log and will be undone. For that a leader has to resign, so
+    /// the length of a record should be known before.
     pub fn append_now(host: *Host, record: []const u8) AppendNowError!Position {
         const io = host.io;
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
-        errdefer host.astray = host.options.ahead;
+        errdefer host.go_astray();
         if (record.len > host.options.record_bytes_max) return error.RecordTooLong;
         if (host.phase != .running) return error.HostStopped;
-        if (!host.status.ready) return error.NotLeader;
+        if (!host.status.ready or host.astray) return error.NotLeader;
         return host.put(record);
     }
 
-    /// The application, which is ahead, has done something and cannot say what. If this node leads
-    /// that ends `run`, and otherwise the application starts again from the log.
+    /// The application, which is ahead, has done something and cannot say what. It starts again
+    /// from the log, and if this node leads it stops leading.
     pub fn append_failed(host: *Host) void {
         assert(host.options.ahead);
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
+        host.go_astray();
+    }
+
+    /// Nothing more is taken before `run` has seen it.
+    fn go_astray(host: *Host) void {
+        if (!host.options.ahead) return;
         host.astray = true;
+        host.ready.store(false, .release);
+        host.leadership_changed.broadcast(host.io);
         host.work.signal(host.io);
     }
 
@@ -543,7 +557,7 @@ pub const Host = struct {
     pub fn position_now(host: *Host) error{NotLeader}!Position {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        if (!host.status.ready) return error.NotLeader;
+        if (!host.status.ready or host.astray) return error.NotLeader;
         return .{ .term = host.status.term, .end = host.status.appended };
     }
 
@@ -641,6 +655,15 @@ pub const Host = struct {
         // `run` takes it soon, and `target` is borrowed until then.
         change.waiter.event.waitUncancelable(io);
         return change.result;
+    }
+
+    /// Of a leader: the other nodes, in no order. `raft.peers_max` of `out` are enough.
+    pub fn peers_progress(host: *Host, out: *[raft.peers_max]raft.Peer) []raft.Peer {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const peers = out[0..host.peers_len];
+        @memcpy(peers, host.peers[0..host.peers_len]);
+        return peers;
     }
 
     pub fn status_now(host: *Host) Status {
@@ -848,16 +871,24 @@ pub const Host = struct {
     /// After every call of the driver.
     fn stepped(host: *Host) Driver.Fault!void {
         host.publish();
-        if (host.is_astray()) return host.fail(error.StateMachineFailed);
+        if (try host.has_to_resign()) {
+            try host.driver.resign(host.io);
+            host.publish();
+            assert(!host.leads());
+        }
         try host.snapshot_consider();
     }
 
-    /// Whether the application of a leader has done something that is in no log. Nobody else will
-    /// have that, so this node must not go on.
-    fn is_astray(host: *Host) bool {
+    /// Whether the application of this leader has done something that is in no log. Nobody else
+    /// will have that, so this node must not lead on. When the next leader begins, the application
+    /// starts again from the log.
+    fn has_to_resign(host: *Host) Driver.Fault!bool {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        return host.astray and host.status.ready;
+        if (!host.astray) return false;
+        // It has had no leave since it last had what the log says, so nothing would undo that.
+        if (host.ahead_term == null) return host.fail(error.StateMachineFailed);
+        return host.status.ready;
     }
 
     /// Tells everybody what the last call of the driver has changed.
@@ -890,8 +921,9 @@ pub const Host = struct {
         }
         const leadership_before = host.leadership_locked();
         status.ready = ready;
-        host.ready.store(ready, .release);
+        host.ready.store(ready and !host.astray, .release);
         status.node = node;
+        host.peers_len = host.driver.node.peers_progress(&host.peers).len;
         if (!std.meta.eql(leadership_before, host.leadership_locked())) {
             host.leadership_changed.broadcast(io);
         }

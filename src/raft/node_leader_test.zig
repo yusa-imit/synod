@@ -606,6 +606,47 @@ test "leader: one that hears from no quorum for election_ticks steps down at its
     try fixtures.expect_pre_vote_reply(asked, 2, 2, true);
 }
 
+test "leader: one that resigns follows nobody, at its term, and others tell it nothing new" {
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, config, &fresh, low);
+    defer rig.deinit(testing.allocator);
+    // Nobody but a leader can.
+    try testing.expectEqual(@as(usize, 0), (try rig.node.step(.resign)).items.len);
+    _ = try elect(&rig, 3);
+    _ = try rig.node.step(.{ .propose = "x" });
+    const effects = try rig.node.step(.resign);
+    try testing.expectEqual(@as(usize, 1), effects.items.len);
+    try testing.expectEqual(types.NodeId.none, effects.items[0].leader_changed);
+    try testing.expectEqual(node_module.Role.follower, rig.node.status().role);
+    try testing.expectEqual(term(1), rig.node.status().term);
+    try testing.expectEqual(node_id(1), rig.node.status().vote);
+    try rig.node.check_invariants();
+    try testing.expectError(error.ProposeNotLeader, rig.node.step(.{ .propose = "y" }));
+
+    // It may win again, at a later term. What it had proposed is still in its log.
+    try testing.expectEqual(@as(u64, 2), @backingInt(rig.node.status().last_index));
+    for (0..2 * config.election_ticks) |_| _ = try tick(&rig);
+    try testing.expectEqual(node_module.Role.pre_candidate, rig.node.status().role);
+}
+
+test "leader: it can say how far each peer is, and for how long that has said nothing" {
+    var rig: Rig = undefined;
+    try rig.init_fixed(testing.allocator, config, &with_learner, low);
+    defer rig.deinit(testing.allocator);
+    var buffer: [node_module.peers_max]node_module.Peer = undefined;
+    try testing.expectEqual(@as(usize, 0), rig.node.peers_progress(&buffer).len);
+    var requests: [3]AppendRequest = undefined;
+    const first = try request_to(try appends(try elect(&rig, 3), &requests), 3);
+    _ = try tick(&rig);
+    _ = try fixtures.accept(&rig, first);
+    _ = try tick(&rig);
+    try testing.expectEqualDeep(@as([]const node_module.Peer, &.{
+        .{ .id = node_id(2), .matched = idx(0), .silent_ticks = 2 },
+        .{ .id = node_id(3), .matched = idx(1), .silent_ticks = 1 },
+        .{ .id = node_id(4), .matched = idx(0), .silent_ticks = 2 },
+    }), @as([]const node_module.Peer, rig.node.peers_progress(&buffer)));
+}
+
 test "leader: a learner that answers does not keep the leader in office" {
     var rig: Rig = undefined;
     try rig.init_fixed(testing.allocator, config, &with_learner, low);
