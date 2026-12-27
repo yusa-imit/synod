@@ -100,6 +100,15 @@ pub const Deps = struct {
     application: Application,
 };
 
+/// Who leads the cluster, as far as this node knows.
+pub const Leadership = struct {
+    term: Term,
+    /// `.none` if this node knows of nobody.
+    leader: NodeId,
+    /// This node does, and takes records.
+    ready: bool,
+};
+
 pub const Status = struct {
     node: raft.Status,
     /// Whether `append` and `read_barrier` are taken here.
@@ -148,17 +157,24 @@ pub const Host = struct {
     work: Io.Condition,
     /// `gathered` has room again, or nobody will take it.
     room: Io.Condition,
+    /// Another node leads, or this one begins or ends to.
+    leadership_changed: Io.Condition,
     /// Something for the task that writes snapshots, or for the one that sends them.
     job_ready: Io.Condition,
     errand_ready: Io.Condition,
     phase: enum { running, stopping, stopped },
     status: Status,
-    /// `status.ready`, for `leads`.
+    /// While this node leads: how far the others are.
+    peers: [raft.peers_max]raft.Peer,
+    peers_len: usize,
+    /// `status.ready` without `astray`, for `leads`.
     ready: std.atomic.Value(bool),
     /// What gathers for the next entries.
     gathered: std.ArrayList(u8),
     /// The application has done something that could not be appended (`Options.ahead`).
     astray: bool,
+    /// The term whose whole stream the application has, up to `appended`, and nothing after it.
+    ahead_term: ?Term,
     /// Whether what `applied` counts can still grow: false once a later term has begun.
     open: bool,
     /// Whether some of that term is hidden in a snapshot, so that nobody knows how far it went.
@@ -177,9 +193,13 @@ pub const Host = struct {
 
     /// A snapshot on its way to the disk.
     const Job = struct {
-        /// `held` until a task begins to write it. Of `mutex`.
-        state: enum { none, held, writing, written, failed },
+        /// `wanted` has yet to be held, and `held` to be written. `useless`: the application had
+        /// gone on by then. Of `mutex`, like `end`.
+        state: enum { none, wanted, held, writing, written, useless, failed },
         held: Application.Held,
+        /// How much of the stream of `term` it has. Not known while it is `wanted`.
+        term: Term,
+        end: u64,
         index: u64,
         header: std.ArrayList(u8),
         name: SnapshotFile,
@@ -284,6 +304,8 @@ pub const Host = struct {
             .job = .{
                 .state = .none,
                 .held = undefined,
+                .term = .zero,
+                .end = 0,
                 .index = 0,
                 .header = .empty,
                 .name = undefined,
@@ -296,9 +318,12 @@ pub const Host = struct {
             .mutex = .init,
             .work = .init,
             .room = .init,
+            .leadership_changed = .init,
             .job_ready = .init,
             .errand_ready = .init,
             .phase = .running,
+            .peers = undefined,
+            .peers_len = 0,
             .status = .{
                 .node = undefined,
                 .ready = false,
@@ -309,6 +334,7 @@ pub const Host = struct {
             .ready = .init(false),
             .gathered = .empty,
             .astray = false,
+            .ahead_term = null,
             .open = false,
             .skipped = false,
             .messages = .{},
@@ -384,6 +410,7 @@ pub const Host = struct {
         if (host.phase == .running) host.phase = .stopping;
         host.work.signal(host.io);
         host.room.broadcast(host.io);
+        host.leadership_changed.broadcast(host.io);
     }
 
     /// Takes the messages and files that a `tcp.Transport` receives.
@@ -398,6 +425,33 @@ pub const Host = struct {
     /// Whether this node leads and takes records.
     pub fn leads(host: *const Host) bool {
         return host.ready.load(.acquire);
+    }
+
+    pub fn leadership(host: *Host) Leadership {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        return host.leadership_locked();
+    }
+
+    fn leadership_locked(host: *const Host) Leadership {
+        const node = &host.status.node;
+        const ready = host.status.ready and !host.astray;
+        return .{ .term = node.term, .leader = node.leader, .ready = ready };
+    }
+
+    /// Waits until it is not as it was in `seen`, and returns how it is then.
+    pub fn leadership_wait(
+        host: *Host,
+        seen: *const Leadership,
+    ) (error{HostStopped} || Io.Cancelable)!Leadership {
+        try host.mutex.lock(host.io);
+        defer host.mutex.unlock(host.io);
+        while (true) {
+            if (host.phase != .running) return error.HostStopped;
+            const now = host.leadership_locked();
+            if (!std.meta.eql(now, seen.*)) return now;
+            try host.leadership_changed.wait(host.io, &host.mutex);
+        }
     }
 
     pub const Admission = enum { admitted, wait_for_room, not_leader };
@@ -439,18 +493,36 @@ pub const Host = struct {
     pub const AppendNowError = error{ NotLeader, RecordTooLong, HostStopped, OutOfMemory };
 
     /// As `append`, but it never waits, however much has gathered (`room_wait`). An application
-    /// that is ahead calls it with its lock held, right after it did what `record` says. After
-    /// `NotLeader` that is not in the log, and will be undone. Any other error ends `run`, because
-    /// a leader cannot undo.
+    /// that is ahead calls it with its lock held, right after it did what `record` says. An error
+    /// means that this is not in the log and will be undone. For that a leader has to resign, so
+    /// the length of a record should be known before.
     pub fn append_now(host: *Host, record: []const u8) AppendNowError!Position {
         const io = host.io;
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
-        errdefer host.astray = host.options.ahead;
+        errdefer host.go_astray();
         if (record.len > host.options.record_bytes_max) return error.RecordTooLong;
         if (host.phase != .running) return error.HostStopped;
-        if (!host.status.ready) return error.NotLeader;
+        if (!host.status.ready or host.astray) return error.NotLeader;
         return host.put(record);
+    }
+
+    /// The application, which is ahead, has done something and cannot say what. It starts again
+    /// from the log, and if this node leads it stops leading.
+    pub fn append_failed(host: *Host) void {
+        assert(host.options.ahead);
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        host.go_astray();
+    }
+
+    /// Nothing more is taken before `run` has seen it.
+    fn go_astray(host: *Host) void {
+        if (!host.options.ahead) return;
+        host.astray = true;
+        host.ready.store(false, .release);
+        host.leadership_changed.broadcast(host.io);
+        host.work.signal(host.io);
     }
 
     /// Waits until less than `gather_bytes_max` wait for the disk. For those who call `append_now`,
@@ -485,7 +557,7 @@ pub const Host = struct {
     pub fn position_now(host: *Host) error{NotLeader}!Position {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        if (!host.status.ready) return error.NotLeader;
+        if (!host.status.ready or host.astray) return error.NotLeader;
         return .{ .term = host.status.term, .end = host.status.appended };
     }
 
@@ -585,6 +657,15 @@ pub const Host = struct {
         return change.result;
     }
 
+    /// Of a leader: the other nodes, in no order. `raft.peers_max` of `out` are enough.
+    pub fn peers_progress(host: *Host, out: *[raft.peers_max]raft.Peer) []raft.Peer {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        const peers = out[0..host.peers_len];
+        @memcpy(peers, host.peers[0..host.peers_len]);
+        return peers;
+    }
+
     pub fn status_now(host: *Host) Status {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
@@ -629,8 +710,11 @@ pub const Host = struct {
 
     fn has_work(host: *const Host) bool {
         if (host.messages.first != null or host.change != null) return true;
-        if (host.job.state == .written and !host.job_waits) return true;
-        if (host.job.state == .failed) return true;
+        switch (host.job.state) {
+            .none, .wanted, .held, .writing => {},
+            .written => if (!host.job_waits) return true,
+            .useless, .failed => return true,
+        }
         const proposing = host.outgoing_at < host.outgoing.items.len;
         if (host.gathered.items.len > 0 and !proposing) return true;
         if (host.read_full) return false;
@@ -703,8 +787,13 @@ pub const Host = struct {
     /// that makes room for more.
     fn room_is_kept(host: *Host) bool {
         if (!host.options.ahead or !host.driver.node.log_is_tight()) return false;
-        const awaited = host.machine.awaited orelse return true;
-        return awaited.term != host.outgoing_term or host.proposed >= awaited.end;
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        return switch (host.job.state) {
+            .none, .wanted, .useless, .failed => true,
+            .held, .writing, .written => host.job.term != host.outgoing_term or
+                host.proposed >= host.job.end,
+        };
     }
 
     fn outgoing_take(host: *Host) void {
@@ -782,16 +871,24 @@ pub const Host = struct {
     /// After every call of the driver.
     fn stepped(host: *Host) Driver.Fault!void {
         host.publish();
-        if (host.is_astray()) return host.fail(error.StateMachineFailed);
+        if (try host.has_to_resign()) {
+            try host.driver.resign(host.io);
+            host.publish();
+            assert(!host.leads());
+        }
         try host.snapshot_consider();
     }
 
-    /// Whether the application of a leader has done something that is in no log. Nobody else will
-    /// have that, so this node must not go on.
-    fn is_astray(host: *Host) bool {
+    /// Whether the application of this leader has done something that is in no log. Nobody else
+    /// will have that, so this node must not lead on. When the next leader begins, the application
+    /// starts again from the log.
+    fn has_to_resign(host: *Host) Driver.Fault!bool {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        return host.astray and host.status.ready;
+        if (!host.astray) return false;
+        // It has had no leave since it last had what the log says, so nothing would undo that.
+        if (host.ahead_term == null) return host.fail(error.StateMachineFailed);
+        return host.status.ready;
     }
 
     /// Tells everybody what the last call of the driver has changed.
@@ -820,10 +917,16 @@ pub const Host = struct {
             status.applied = 0;
             host.open = true;
             host.skipped = false;
+            if (host.options.ahead) host.ahead_term = node.term;
         }
+        const leadership_before = host.leadership_locked();
         status.ready = ready;
-        host.ready.store(ready, .release);
+        host.ready.store(ready and !host.astray, .release);
         status.node = node;
+        host.peers_len = host.driver.node.peers_progress(&host.peers).len;
+        if (!std.meta.eql(leadership_before, host.leadership_locked())) {
+            host.leadership_changed.broadcast(io);
+        }
         for (host.driver.reads_done()) |*done| {
             host.reads_finish_locked(done.read.ctx, switch (done.outcome) {
                 .ready => .done,
@@ -869,10 +972,9 @@ pub const Host = struct {
         defer host.mutex.unlock(io);
         host.phase = .stopped;
         host.append_end();
-        if (host.job.state == .held) {
-            host.job.held.vtable.release(host.job.held.ptr);
-            host.job.state = .failed;
-        }
+        if (host.job.state == .held) host.job.held.vtable.release(host.job.held.ptr);
+        if (host.job.state == .held or host.job.state == .wanted) host.job.state = .failed;
+        host.leadership_changed.broadcast(io);
         for ([_]*waiting.List{ &host.messages, &host.positions, &host.reads }) |list| {
             while (list.first) |waiter| list.finish(io, waiter, .stopped);
         }
@@ -906,6 +1008,7 @@ pub const Host = struct {
         defer host.mutex.unlock(host.io);
         host.append_end();
         host.astray = false;
+        host.ahead_term = null;
     }
 
     // ---- snapshots ---------------------------------------------------------------------------
@@ -921,14 +1024,20 @@ pub const Host = struct {
             // The node asks again with its next step.
             return host.driver.snapshot_abandon();
         }
-        const held = host.machine.hold(host.gpa, &host.job.header) catch
+        const job = &host.job;
+        const end = host.machine.header_write(host.gpa, &job.header) catch
+            return host.fail(error.StateMachineFailed);
+        job.term = host.machine.term;
+        job.index = @backingInt(awaited.index);
+        // Holding a large state takes its time, and a leader has to be heard meanwhile. If its
+        // application is ahead, the task that writes the snapshot can hold it as well.
+        if (end != null) job.held = host.machine.hold() catch
             return host.fail(error.StateMachineFailed);
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        host.job.held = held orelse return host.driver.snapshot_abandon();
-        host.job.index = @backingInt(awaited.index);
+        job.end = end orelse 0;
+        job.state = if (end == null) .wanted else .held;
         host.job_waits = false;
-        host.job.state = .held;
         host.job_ready.signal(host.io);
     }
 
@@ -949,18 +1058,52 @@ pub const Host = struct {
             if (try host.snapshot_write()) continue;
             try host.mutex.lock(io);
             defer host.mutex.unlock(io);
-            while (host.job.state != .held) {
+            while (host.job.state != .held and host.job.state != .wanted) {
                 if (host.phase != .running) return;
                 try host.job_ready.wait(io, &host.mutex);
             }
         }
     }
 
-    /// Writes the snapshot that is held, if there is one. `run` has a task for that, and tests call
-    /// it by hand.
+    /// Holds what `snapshot_consider` could not wait for.
+    fn snapshot_hold(host: *Host) void {
+        const io = host.io;
+        const job = &host.job;
+        const application = host.deps.application;
+        application.enter();
+        defer application.leave();
+        // Whoever would change these two has the lock of the application.
+        const end: ?u64 = end: {
+            host.mutex.lockUncancelable(io);
+            defer host.mutex.unlock(io);
+            const is_ahead = host.ahead_term == job.term and !host.astray;
+            break :end if (is_ahead) host.status.appended else null;
+        };
+        var result: ?(interfaces.StateMachine.ApplyError!Application.Held) = null;
+        if (end != null) result = application.vtable.hold(application.ptr);
+        host.mutex.lockUncancelable(io);
+        defer host.mutex.unlock(io);
+        assert(job.state == .wanted); // `close` comes after the task that this is.
+        host.work.signal(io);
+        const held = result orelse {
+            job.state = .useless;
+            return;
+        };
+        job.held = held catch {
+            job.state = .failed;
+            return;
+        };
+        job.end = end.?;
+        Machine.header_end_set(job.header.items, job.end);
+        job.state = .held;
+    }
+
+    /// Writes the snapshot that is wanted or held, if there is one. `run` has a task for that, and
+    /// tests call it by hand.
     pub fn snapshot_write(host: *Host) Io.Cancelable!bool {
         const io = host.io;
         const job = &host.job;
+        if (host.job_state() == .wanted) host.snapshot_hold();
         {
             try host.mutex.lock(io);
             defer host.mutex.unlock(io);
@@ -997,7 +1140,8 @@ pub const Host = struct {
     /// log for good.
     fn snapshot_come(host: *Host) Driver.Fault!void {
         switch (host.job_state()) {
-            .none, .held, .writing => return,
+            .none, .wanted, .held, .writing => return,
+            .useless => {},
             .failed => return host.fail(error.StoreIoFailed),
             .written => {},
         }
@@ -1006,7 +1150,8 @@ pub const Host = struct {
         else
             false;
         if (wanted) {
-            const safe = host.machine.held_is_safe() orelse {
+            const useless = host.job_state() == .useless;
+            const safe = if (useless) false else host.machine.held_is_safe(host.job.end) orelse {
                 host.job_waits = true;
                 return;
             };

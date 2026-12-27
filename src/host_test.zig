@@ -16,6 +16,7 @@ const waiting = @import("host/waiting.zig");
 const wire = @import("wire.zig");
 
 const Host = host_module.Host;
+const Machine = @import("host/machine.zig").Machine;
 const Message = types.Message;
 const NodeId = types.NodeId;
 const Position = host_module.Position;
@@ -195,6 +196,28 @@ const Table = struct {
             if (index == seat.snapshot_index) return;
             seat.snapshot_index = index;
             try seat.table.snapshots.append(gpa, try seat.snapshot_numbers());
+            try seat.table.snapshots.append(gpa, try seat.restored_numbers());
+        }
+
+        /// What the application would have if the node started now, from that snapshot and what
+        /// comes after it in the log.
+        fn restored_numbers(seat: *Seat) ![]u64 {
+            var journal: Journal = .{};
+            errdefer journal.deinit();
+            var machine: Machine = undefined;
+            const store = interfaces.LogStore.init(&seat.store);
+            const files = &seat.host.files;
+            const record_bytes_max = seat.host.options.record_bytes_max;
+            try machine.init(gpa, journal.application(), null, store, files, record_bytes_max);
+            defer machine.deinit(gpa);
+            const found = (try seat.store.load_snapshot()).?;
+            var reader = std.Io.Reader.fixed(found.snapshot.data);
+            try machine.restore(&reader);
+            while (machine.index < seat.host.machine.index) {
+                const entry = try seat.store.get(@fromBackingInt(machine.index + 1));
+                try machine.apply(&entry);
+            }
+            return journal.numbers.toOwnedSlice(gpa);
         }
 
         /// What is in the file of the snapshot that this node has now.
@@ -603,6 +626,10 @@ test "host: a log that has run full makes room, though the application is ahead 
 }
 
 test "host: an application that could not append what it did starts again from the log" {
+    for ([_]bool{ false, true }) |can_say_what| try append_failure_run(can_say_what);
+}
+
+fn append_failure_run(can_say_what: bool) !void {
     var table: Table = undefined;
     try table.init(4, true);
     defer table.deinit();
@@ -623,20 +650,50 @@ test "host: an application that could not append what it did starts again from t
         while (table.queue.items.len > 0) try table.deliver();
     }
     try Journal.apply(&seat.journal, "87654321");
-    try testing.expectError(error.NotLeader, seat.host.append_now("87654321"));
+    if (can_say_what) {
+        try testing.expectError(error.NotLeader, seat.host.append_now("87654321"));
+    } else seat.host.append_failed();
+    // No snapshot may have it.
+    try testing.expectEqual(seat.host.status.term, seat.host.ahead_term.?);
+    seat.host.job.state = .wanted;
+    seat.host.job.term = seat.host.status.term;
+    try testing.expect(!try seat.host.snapshot_write());
+    try testing.expectEqual(.useless, seat.host.job.state);
     try testing.expectEqual(len + 1, seat.journal.numbers.items.len);
     try table.settle();
     try testing.expectEqual(len, seat.journal.numbers.items.len);
     try table.check();
 
-    // While it leads nothing can undo it.
+    // While it leads only another leader can undo it, so it resigns.
     const now = for (&table.seats) |*other| {
         if (other.host.leads()) break other;
     } else unreachable;
-    const long: [151]u8 = @splat(1);
-    try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
+    const term = now.host.status.term;
+    try Journal.apply(&now.journal, "87654321");
+    if (can_say_what) {
+        const long: [151]u8 = @splat(1);
+        try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
+    } else now.host.append_failed();
+    // At once: nobody may see what is not there for good, or build on it.
+    try testing.expect(!now.host.leads());
+    try testing.expectEqual(.not_leader, now.host.admission());
+    try testing.expectError(error.NotLeader, now.host.append_now("12345678"));
+    try testing.expectError(error.NotLeader, now.host.position_now());
     table.now_ms_ += 20;
-    try testing.expectError(error.StateMachineFailed, now.host.turn());
+    try now.host.turn();
+    try testing.expectEqual(.follower, now.host.status.node.role);
+    try table.settle();
+    try testing.expect(now.host.status.node.term.order(term) == .gt);
+    try testing.expectEqual(len, now.journal.numbers.items.len);
+    try table.check();
+
+    // One that did it without leave can never be put right.
+    const other = for (&table.seats) |*other| {
+        if (!other.host.leads()) break other;
+    } else unreachable;
+    try testing.expectEqual(null, other.host.ahead_term);
+    other.host.append_failed();
+    try testing.expectError(error.StateMachineFailed, other.host.turn());
 }
 
 /// An application and a transport for which a snapshot takes for ever, and that do not say so when
@@ -708,10 +765,10 @@ test "host: stops while a snapshot is written and one is sent" {
 
     var running = try io.concurrent(Host.run, .{&host});
     const start_ms = socket.now_ms(io);
-    while (!host.status_now().ready) {
-        try testing.expect(socket.now_ms(io) - start_ms < 20_000);
-        try socket.timeout_of(1).sleep(io);
-    }
+    var leadership = host.leadership();
+    while (!leadership.ready) leadership = try host.leadership_wait(&leadership);
+    try testing.expectEqual(node_of(1), leadership.leader);
+    try testing.expectEqual(leadership, host.leadership());
     for (0..options_of(1).raft.snapshot_entries_min) |_| {
         try host.wait(try host.append("12345678"), .none);
     }
@@ -725,7 +782,9 @@ test "host: stops while a snapshot is written and one is sent" {
         if (socket.now_ms(io) - start_ms > 40_000) @panic("nothing began");
         try socket.timeout_of(1).sleep(io);
     }
+    var waiting_for_end = try io.concurrent(Host.leadership_wait, .{ &host, &leadership });
     host.stop();
+    try testing.expectError(error.HostStopped, waiting_for_end.await(io));
     const stop_ms = socket.now_ms(io);
     while (host.status_now().ready) {
         if (socket.now_ms(io) - stop_ms > 20_000) @panic("the host does not stop");

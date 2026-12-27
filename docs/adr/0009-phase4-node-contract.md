@@ -53,7 +53,8 @@ pub const Input = union(enum) { message: *const Message, tick, propose: []const 
     conf_change: *const Configuration, // target C_new and learners, settled; leader only
     read_index: u64, // ctx, echoed in `Read`; leader only
     snapshot_saved: Index, // the pending snapshot_due, saved and synced; emits nothing
-    snapshot_abandoned: Index }; // it never comes; emits nothing, a later step names another
+    snapshot_abandoned: Index, // it never comes; emits nothing, a later step names another
+    resign }; // stop leading, at the same term; nothing on any other node
 pub const Read = struct { ctx: u64, index: Index };
 pub const SnapshotSend = struct { header: Header, snapshot: log.Base };
 pub const SnapshotDue = struct { snapshot: log.Base, configuration: Configuration };
@@ -125,6 +126,10 @@ node (`Input.snapshot_abandoned`), and its next step names a new due. A snapshot
 installed meanwhile takes the place of the one that is awaited (`Driver.snapshot_awaited`). A crash
 forgets it. The log has to have room for what is appended while a snapshot is written, or proposals
 are refused until it is done.
+
+**Resigning (added for the host, ADR-013).** A leader whose state machine has done something that is
+in no log must not lead on. `Input.resign` makes it a follower of nobody at the same term, as when
+it has not heard from a quorum. That is always safe: a leader may fall silent at any time.
 
 **A log that runs full (added in item 10).** A log is tight when a quarter or less of its slots or
 bytes is free, or the largest entry would not fit. Then a snapshot is due however few entries it

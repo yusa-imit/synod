@@ -42,14 +42,20 @@ taken back.
 
 **An application that did something and could not append it** is no copy of the log any more. If the
 node has stopped leading in between, it goes the way above. If it still leads (no memory, or a record
-that is too long) nothing would ever take it back, so the host stops with a fault. The length of a
-record has to be known before the command changes anything.
+that is too long) only another leader's term takes it back, so it resigns (`Input.resign`, ADR-009)
+and takes nothing more from that moment on. The cluster is without a leader for an election timeout
+then, so the length of a record should be known before the command changes anything. An application
+that does something without leave (`admission`) on a node that has not led is a mistake of its own,
+which nothing would ever put right: the host stops with a fault.
 
 ### Snapshots
 
 **The state is held, not written.** `hold` returns something that stays as it is while the
 application goes on: a copy, a version, or a file system's snapshot. A task of its own writes it into
-a file (`Held.write`), and the node waits for nothing but `hold` (`SnapshotLater`, ADR-009).
+a file (`Held.write`), and the node waits for nothing but `hold` (`SnapshotLater`, ADR-009). A
+leader whose application is ahead does not even wait for that: the task holds the state too, at any
+time before the term ends, for the file says how much it has (see below). Copying 1 GB takes longer
+than an election timeout.
 
 **A file, and its name in the log.** `Options.raft.message_limits.snapshot_bytes_max` is 40 bytes
 now, however long the state is: index, size and hash of a file in a directory that the host has for
@@ -82,6 +88,8 @@ application wait, and what the snapshot needs may go on into the last eighth (`r
 
 ## Consequences
 
+- Who leads is for others to know as well: `leadership`, and `leadership_wait` for a task that has to
+  do something when that changes. `peers_progress` says how far the other nodes are.
 - An application has to have a lock, or one task that does everything, so that `admission`, the
   command and `append_now` happen together. Both databases have that.
 - The leader answers after one round trip and a sync on two disks, as before. A failed leader costs

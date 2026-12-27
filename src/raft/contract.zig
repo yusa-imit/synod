@@ -68,6 +68,9 @@ pub const Input = union(enum) {
     /// Nothing comes of the pending `snapshot_due` at this index. Emits nothing; a later step
     /// names a new one.
     snapshot_abandoned: Index,
+    /// The state machine of a leader is no good any more, so it stops leading, at the same term.
+    /// Nothing if it does not lead.
+    resign,
 };
 
 /// One ReadIndex read: the caller's `ctx` and the commit index it must see applied (ADR-009).
@@ -155,6 +158,18 @@ pub const Status = struct {
     configuration_index: Index,
     /// Reads registered and neither ready nor failed yet.
     reads_pending: u32,
+};
+
+/// Most other nodes that a leader sends to.
+pub const peers_max = membership.conf_ids_max;
+
+/// Another node, as a leader sees it.
+pub const Peer = struct {
+    id: NodeId,
+    /// Its log is the leader's up to here, on its disk.
+    matched: Index,
+    /// For how many ticks nothing has come from it.
+    silent_ticks: u64,
 };
 
 pub const InitError = Allocator.Error || ConfError || membership.ConfDecodeError ||
