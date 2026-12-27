@@ -50,6 +50,9 @@ const Journal = struct {
     sum: u64 = 0,
     /// For the tasks of a writer that is ahead.
     mutex: std.Io.Mutex = .init,
+    /// Nothing comes of every third snapshot.
+    copies_count: u32 = 0,
+    is_abandoned: bool = false,
 
     fn deinit(journal: *Journal) void {
         journal.numbers.deinit(gpa);
@@ -85,7 +88,8 @@ const Journal = struct {
     fn hold(ptr: *anyopaque) StateMachine.ApplyError!host_module.Application.Held {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         const copy = gpa.create(Journal) catch return error.StateMachineFailed;
-        copy.* = .{ .sum = journal.sum };
+        journal.copies_count += 1;
+        copy.* = .{ .sum = journal.sum, .is_abandoned = journal.copies_count % 3 == 0 };
         copy.numbers = journal.numbers.clone(gpa) catch {
             gpa.destroy(copy);
             return error.StateMachineFailed;
@@ -93,9 +97,13 @@ const Journal = struct {
         return .{ .ptr = copy, .vtable = &.{ .write = write, .release = release } };
     }
 
-    fn write(ptr: *anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    fn write(
+        ptr: *anyopaque,
+        writer: *std.Io.Writer,
+    ) host_module.Application.Held.WriteError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         try writer.writeInt(u64, journal.sum, .little);
+        if (journal.is_abandoned) return error.Abandoned;
         try writer.writeInt(u64, journal.numbers.items.len, .little);
         for (journal.numbers.items) |number| try writer.writeInt(u64, number, .little);
     }

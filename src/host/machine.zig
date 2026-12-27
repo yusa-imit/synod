@@ -62,9 +62,14 @@ pub const Application = struct {
         ptr: *anyopaque,
         vtable: *const Held.VTable,
 
+        pub const WriteError = Io.Writer.Error || Io.Cancelable || error{
+            StateMachineFailed,
+            /// Not this time. The node goes on without this snapshot, and asks for another one.
+            Abandoned,
+        };
+
         pub const VTable = struct {
-            write: *const fn (*anyopaque, *Io.Writer) (Io.Writer.Error || Io.Cancelable ||
-                error{StateMachineFailed})!void,
+            write: *const fn (*anyopaque, *Io.Writer) WriteError!void,
             /// It is not needed any more. Called once, also if it was never written.
             release: *const fn (*anyopaque) void,
         };

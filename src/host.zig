@@ -217,7 +217,7 @@ pub const Host = struct {
     /// A snapshot on its way to the disk.
     const Job = struct {
         /// `wanted` has yet to be held, and `held` to be written. `useless`: the application had
-        /// gone on by then. Of `mutex`, like `end`.
+        /// gone on by then, or has abandoned it. Of `mutex`, like `end`.
         state: enum { none, wanted, held, writing, written, useless, failed },
         held: Application.Held,
         /// How much of the stream of `term` it has. Not known while it is `wanted`.
@@ -1253,6 +1253,10 @@ pub const Host = struct {
         host.work.signal(io);
         job.name = result catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.Abandoned => {
+                job.state = .useless;
+                return true;
+            },
             else => return true,
         };
         job.state = .written;
