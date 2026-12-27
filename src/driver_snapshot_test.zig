@@ -207,6 +207,10 @@ const KvSm = struct {
     snapshot_calls: u32 = 0,
     out_of_order: bool = false,
     fail_snapshot: bool = false,
+    /// `snapshot` holds the stream in `held` and says `SnapshotLater`.
+    later: bool = false,
+    held: [snapshot_full_bytes]u8 = undefined,
+    held_len: usize = 0,
     fail_restore: bool = false,
 
     /// The reference model: the state change of one command, with no index bookkeeping.
@@ -257,9 +261,14 @@ const KvSm = struct {
     }
 
     pub fn snapshot(sm: *KvSm, writer: *std.Io.Writer) StateMachine.SnapshotError!void {
-        if (sm.trace) |trace| trace.push(.sm_snapshot);
         sm.snapshot_calls += 1;
+        // The trace is of a snapshot that is saved in the same call.
+        if (sm.trace) |trace| if (!sm.later) trace.push(.sm_snapshot);
         if (sm.fail_snapshot) return error.StateMachineFailed;
+        if (sm.later) {
+            sm.held_len = sm.encode(&sm.held).len;
+            return error.SnapshotLater;
+        }
         var buffer: [snapshot_full_bytes]u8 = undefined;
         try writer.writeAll(sm.encode(&buffer));
     }
@@ -597,6 +606,76 @@ test "driver snapshot: due saves, syncs, confirms, and the log base advances" {
     try testing.expectEqual(rig.saves, rig.sm.snapshot_calls);
     try testing.expect(rig.driver.node.log.base.index != Index.zero);
     try testing.expect(rig.status().snapshot_index != Index.zero);
+}
+
+/// A lone leader whose state machine holds a snapshot, with two entries applied since.
+fn later_rig(rig: *Rig) !void {
+    try rig.create(testing.allocator, spec_small, &one_voter);
+    errdefer rig.destroy(testing.allocator);
+    rig.sm.later = true;
+    try rig.boot(testing.allocator);
+    try rig.elect();
+    try testing.expectEqual(null, rig.driver.snapshot_awaited());
+    var i: u64 = 0;
+    while (rig.sm.snapshot_calls == 0) : (i += 1) try rig.put(i);
+    for (0..2) |_| {
+        try rig.put(i);
+        i += 1;
+    }
+}
+
+test "driver snapshot: one that comes later is saved as of when it was held" {
+    var rig: Rig = undefined;
+    try later_rig(&rig);
+    defer rig.destroy(testing.allocator);
+    const awaited = rig.driver.snapshot_awaited().?;
+    try testing.expectEqual(@backingInt(awaited.index) + 2, rig.sm.applied_index);
+    try testing.expectEqual(@as(u32, 1), rig.sm.snapshot_calls); // Not asked for again.
+    try testing.expectEqual(Index.zero, rig.status().snapshot_index);
+    try testing.expectEqual(null, rig.store.snapshot);
+
+    rig.trace.len = 0;
+    try rig.driver.snapshot_finish(testing.io, rig.sm.held[0..rig.sm.held_len]);
+    try testing.expectEqual(@as(usize, 1), rig.trace.count(.save_snapshot));
+    try testing.expectEqual(@as(usize, 1), rig.trace.count(.sync));
+    try testing.expectEqual(null, rig.driver.snapshot_awaited());
+    try testing.expectEqual(awaited.index, rig.status().snapshot_index);
+    const base = @backingInt(rig.driver.node.log.base.index);
+    try testing.expectEqual(@backingInt(awaited.index) - spec_small.trailing, base);
+
+    const want = rig.sm.digest();
+    const applied = rig.sm.applied_index;
+    try rig.restart(testing.allocator);
+    try testing.expectEqual(@backingInt(awaited.index), rig.sm.applied_index);
+    try rig.elect();
+    try testing.expect(rig.sm.applied_index > applied); // The first entry of the new term too.
+    try testing.expectEqual(want, rig.sm.digest());
+}
+
+test "driver snapshot: one that never comes is asked for again" {
+    var rig: Rig = undefined;
+    try later_rig(&rig);
+    defer rig.destroy(testing.allocator);
+    const status = rig.status();
+    rig.driver.snapshot_abandon();
+    try testing.expectEqual(null, rig.driver.snapshot_awaited());
+    try testing.expectEqual(status, rig.status());
+
+    try rig.tick();
+    try testing.expectEqual(@as(u32, 2), rig.sm.snapshot_calls);
+    const again = rig.driver.snapshot_awaited().?;
+    try testing.expectEqual(rig.sm.applied_index, @backingInt(again.index));
+}
+
+test "driver snapshot: one that comes later and is too large is fail-stop" {
+    var rig: Rig = undefined;
+    try later_rig(&rig);
+    defer rig.destroy(testing.allocator);
+    const long = try testing.allocator.alloc(u8, rig.driver.snapshot_buffer.len + 1);
+    defer testing.allocator.free(long);
+    const result = rig.driver.snapshot_finish(testing.io, long);
+    try testing.expectError(error.SnapshotTooLarge, result);
+    try testing.expect(rig.driver.stopped);
 }
 
 test "driver snapshot: the first snapshot is taken at snap_min applied entries, not before" {

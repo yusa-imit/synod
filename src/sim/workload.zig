@@ -127,10 +127,17 @@ pub const KvStateMachine = struct {
         corrupt: bool,
     };
 
-    /// `restore_drops_key` plants a restore that forgets the last key (plan 005 item 6).
-    pub const Fault = enum(u8) { none = 1, restore_drops_key = 2 };
+    /// `restore_drops_key` plants a restore that forgets the last key (plan 005 item 6),
+    /// `held_drifts` a held snapshot that has the state as of when it is taken away.
+    pub const Fault = enum(u8) { none = 1, restore_drops_key = 2, held_drifts = 3 };
 
-    pub const Options = struct { keys_count: u16, applied_max: u32, fault: Fault = .none };
+    pub const Options = struct {
+        keys_count: u16,
+        applied_max: u32,
+        /// `snapshot` holds the stream, says `SnapshotLater`, and `held_take` gives it later.
+        snapshots_later: bool = false,
+        fault: Fault = .none,
+    };
 
     pub const InvariantError = error{KvInvariant};
 
@@ -141,6 +148,12 @@ pub const KvStateMachine = struct {
     values: []u64,
     /// Where `restore` verifies a stream before any register is written.
     staged: []u64,
+    /// The stream of the last snapshot if `snapshots_later`, else empty.
+    held: []u8,
+    /// Whether `held` waits to be taken.
+    holds: bool,
+    /// Digest of the state that `held` has, also after it was taken.
+    held_digest: u64,
     records: []Applied,
     len: u32,
     fault: Fault,
@@ -157,12 +170,19 @@ pub const KvStateMachine = struct {
         const staged = try gpa.alloc(u64, options.keys_count);
         errdefer gpa.free(staged);
 
+        const held_len = if (options.snapshots_later) snapshot_bytes(options.keys_count) else 0;
+        const held = try gpa.alloc(u8, held_len);
+        errdefer gpa.free(held);
+
         const records = try gpa.alloc(Applied, options.applied_max);
         @memset(values, 0);
         @memset(staged, 0);
         kv.* = .{
             .values = values,
             .staged = staged,
+            .held = held,
+            .holds = false,
+            .held_digest = 0,
             .records = records,
             .len = 0,
             .fault = options.fault,
@@ -175,6 +195,7 @@ pub const KvStateMachine = struct {
         assert(kv.records.len > 0);
         assert(kv.staged.len > 0);
         gpa.free(kv.records);
+        gpa.free(kv.held);
         gpa.free(kv.staged);
         gpa.free(kv.values);
         kv.* = undefined;
@@ -240,12 +261,35 @@ pub const KvStateMachine = struct {
         return kv.values[key];
     }
 
-    /// Writes the snapshot stream (module doc); `WriteFailed` when `writer` is too small. The
-    /// registers and the undrained records are untouched.
+    /// Writes the snapshot stream (module doc), or holds it and says `SnapshotLater`;
+    /// `WriteFailed` when `writer` is too small. The registers and the undrained records are
+    /// untouched.
     pub fn snapshot(
         kv: *KvStateMachine,
         writer: *Io.Writer,
     ) interfaces.StateMachine.SnapshotError!void {
+        if (kv.held.len == 0) return kv.snapshot_write(writer);
+        assert(!kv.holds); // The node waits for one at a time.
+        var held = Io.Writer.fixed(kv.held);
+        try kv.snapshot_write(&held);
+        assert(held.end == kv.held.len);
+        kv.holds = true;
+        kv.held_digest = kv.digest();
+        return error.SnapshotLater;
+    }
+
+    /// The stream that `snapshot` held; nothing is held any more. Borrowed until the next call.
+    pub fn held_take(kv: *KvStateMachine) []const u8 {
+        assert(kv.holds);
+        kv.holds = false;
+        if (kv.fault == .held_drifts) {
+            var held = Io.Writer.fixed(kv.held);
+            kv.snapshot_write(&held) catch unreachable; // proof: it fits, as `snapshot` saw.
+        }
+        return kv.held;
+    }
+
+    fn snapshot_write(kv: *const KvStateMachine, writer: *Io.Writer) Io.Writer.Error!void {
         assert(kv.len <= kv.records.len);
         assert(kv.values.len <= std.math.maxInt(u16));
         var crc = std.hash.Crc32.init();
@@ -299,6 +343,7 @@ pub const KvStateMachine = struct {
             return error.StateMachineSnapshotInvalid;
         }
         @memcpy(kv.values, kv.staged);
+        kv.holds = false; // The node has forgotten what it asked for.
         // The planted fault: the last register is not restored.
         if (kv.fault == .restore_drops_key) kv.values[kv.values.len - 1] = 0;
         kv.restores += 1;
@@ -319,6 +364,7 @@ pub const KvStateMachine = struct {
         assert(kv.len <= kv.records.len);
         @memset(kv.values, 0);
         kv.len = 0;
+        kv.holds = false;
         assert(kv.records.len > 0);
     }
 

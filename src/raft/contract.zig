@@ -65,6 +65,9 @@ pub const Input = union(enum) {
     read_index: u64,
     /// The driver saved and synced the pending `snapshot_due` at this index. Emits nothing.
     snapshot_saved: Index,
+    /// Nothing comes of the pending `snapshot_due` at this index. Emits nothing; a later step
+    /// names a new one.
+    snapshot_abandoned: Index,
 };
 
 /// One ReadIndex read: the caller's `ctx` and the commit index it must see applied (ADR-009).

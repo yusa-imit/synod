@@ -14,7 +14,9 @@
 //! keeps goes too, then or at a later tick, if the log is tight (`drop_tail_if_tight`). It emits
 //! nothing, and `Node.step` skips `emit_due` for that step (the driver asserts the `Effects` of a
 //! save empty, ADR-009), so a due owed by then waits for the next step. Any other index, or none
-//! pending, is `SnapshotUnexpected` with no mutation.
+//! pending, is `SnapshotUnexpected` with no mutation. The driver may take its time: entries are
+//! applied meanwhile, and stay in the log. If nothing comes of it (`abandoned`), the next step
+//! names a new one.
 //!
 //! Install (`step_install`, plan 005 item 5, ADR-009 "InstallSnapshot"): the follower side of an
 //! `install_snapshot`. Order: a configuration over the `Config` caps is a `Conf*` error before
@@ -50,17 +52,26 @@ pub fn emit_due(node: *Node) void {
     const enough = above_base >= node.config.snapshot_entries_min;
     if (!enough and !node_init.log_is_tight(node)) return;
 
-    const entry_term = node.log.term_at(node.applied_index) catch |err| switch (err) {
-        // `base <= snapshot_index < applied`, so the index is not below the base.
-        error.LogCompacted => unreachable,
-    };
     node.snapshot_pending = node.applied_index;
-    node.emit(.{ .snapshot_due = .{
-        .snapshot = .{ .index = node.applied_index, .term = entry_term },
-        .configuration = reconfigure.configuration_at(node, node.applied_index),
-    } });
+    node.emit(.{ .snapshot_due = awaited(node).? });
     assert(node.effects[node.effects_len - 1].phase() == .snapshot);
     assert(node.snapshot_pending == node.applied_index);
+}
+
+/// The pending due, with the configuration as of its index, or null.
+pub fn awaited(node: *Node) ?SnapshotDue {
+    const index = node.snapshot_pending;
+    if (index == .zero) return null;
+
+    assert(index.order(node.applied_index) != .gt);
+    const term = node.log.term_at(index) catch |err| switch (err) {
+        // `base <= snapshot_index < pending`: only a save moves the base past what was applied.
+        error.LogCompacted => unreachable,
+    };
+    return .{
+        .snapshot = .{ .index = index, .term = term },
+        .configuration = reconfigure.configuration_at(node, index),
+    };
 }
 
 /// Drops the entries kept at or below the last snapshot if the log is tight: room for new ones
@@ -95,6 +106,17 @@ pub fn saved(node: *Node, index: Index) error{SnapshotUnexpected}!void {
     drop_tail_if_tight(node);
     assert(node.log.base.index.order(node.snapshot_index) != .gt);
     assert(node.effects_len == 0); // ADR-009: the driver asserts this step's Effects empty.
+}
+
+/// Handles `Input.snapshot_abandoned(index)`: the driver could not save the pending due. Emits
+/// nothing. Errors as `saved`.
+pub fn abandoned(node: *Node, index: Index) error{SnapshotUnexpected}!void {
+    if (node.snapshot_pending == .zero) return error.SnapshotUnexpected;
+    if (node.snapshot_pending != index) return error.SnapshotUnexpected;
+
+    assert(index.order(node.applied_index) != .gt);
+    node.effects_len = 0;
+    node.snapshot_pending = .zero;
 }
 
 /// Sends the peer in progress `slot` an `install_snapshot` for the node's last snapshot, and
@@ -267,4 +289,5 @@ const Configuration = types.Configuration;
 const Index = types.Index;
 const Node = node_module.Node;
 const NodeId = types.NodeId;
+const SnapshotDue = @import("contract.zig").SnapshotDue;
 const SnapshotRequest = types.SnapshotRequest;

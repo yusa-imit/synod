@@ -86,12 +86,24 @@ test "progress: on_snapshot_acked at exactly next - 1 sets match and returns to 
     try p.check_invariants();
 }
 
-test "progress: on_snapshot_acked with a stale, early or zero index changes nothing" {
+test "progress: on_snapshot_acked of an older snapshot resumes the peer after that one" {
+    var p = tracker(2, 3, .probe);
+    p.on_snapshot_sent(idx(10));
+
+    try testing.expect(p.on_snapshot_acked(idx(9)));
+    try testing.expectEqual(idx(9), p.match);
+    try testing.expectEqual(idx(10), p.next);
+    try testing.expectEqual(progress_module.State.probe, p.state);
+    try testing.expectEqual(@as(u32, 0), p.inflight_count);
+    try p.check_invariants();
+}
+
+test "progress: on_snapshot_acked of no news or of more than was sent changes nothing" {
     var p = tracker(2, 3, .probe);
     p.on_snapshot_sent(idx(10));
     const sent = p;
 
-    for ([_]u64{ 0, 2, 9, 11, 1000 }) |wrong| {
+    for ([_]u64{ 0, 1, 2, 11, 1000 }) |wrong| {
         try testing.expect(!p.on_snapshot_acked(idx(wrong)));
         try testing.expectEqual(sent, p);
     }
@@ -327,14 +339,36 @@ test "install leader: the matching response probes from match + 1 and then commi
     try testing.expectEqual(idx(8), rig.node.status().commit_index);
 }
 
-test "install leader: stale, early, duplicate and lower-term responses change nothing" {
+test "install leader: an ack of an older snapshot counts, and what is missing is sent" {
+    for ([_]u64{ 3, 6 }) |older| {
+        var rig: Rig = undefined;
+        try compacted(&rig); // The log holds what comes after 4.
+        defer rig.deinit(testing.allocator);
+        _ = try behind(&rig);
+
+        const effects = try recv(&rig, snapshot_ack(2, 2, older));
+        const peer = fixtures.leader_progress(&rig.node)[0];
+        try testing.expectEqual(idx(older), peer.match);
+        if (older < 4) {
+            try testing.expectEqual(@as(u32, 1), snapshots_to(effects, 2));
+            try testing.expectEqual(progress_module.State.snapshot, peer.state);
+            try testing.expectEqual(idx(8), peer.next);
+        } else {
+            const request = try fixtures.append_to(effects, 2);
+            try testing.expectEqual(idx(older), request.prev_log_index);
+            try testing.expectEqual(progress_module.State.probe, peer.state);
+        }
+    }
+}
+
+test "install leader: empty, early, duplicate and lower-term responses change nothing" {
     var rig: Rig = undefined;
     try compacted(&rig);
     defer rig.deinit(testing.allocator);
     _ = try behind(&rig);
     const sent = fixtures.leader_progress(&rig.node)[0];
 
-    for ([_]u64{ 0, 6, 8, 100 }) |wrong| {
+    for ([_]u64{ 0, 8, 100 }) |wrong| {
         const effects = try recv(&rig, snapshot_ack(2, 2, wrong));
         try testing.expectEqual(@as(usize, 0), effects.items.len);
         try testing.expectEqual(sent, fixtures.leader_progress(&rig.node)[0]);

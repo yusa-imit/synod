@@ -126,7 +126,7 @@ test "interfaces: named error sets have exactly the declared variants" {
     }
     const snapshot_error: SnapshotError = error.WriteFailed;
     switch (snapshot_error) {
-        error.WriteFailed, error.StateMachineFailed => {},
+        error.WriteFailed, error.StateMachineFailed, error.SnapshotLater => {},
     }
     const restore_error: RestoreError = error.EndOfStream;
     switch (restore_error) {

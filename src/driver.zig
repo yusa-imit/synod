@@ -19,7 +19,9 @@
 //! `StateMachine.snapshot` into `snapshot_buffer` (`message_limits.snapshot_bytes_max` bytes,
 //! allocated by `init`; one byte more is `SnapshotTooLarge`), `save_snapshot`, `sync`, then
 //! `step(.snapshot_saved)`, whose `Effects` are asserted empty. Any failure is a fail-stop
-//! `Fault` and the node is never told, so nothing compacts. `init` loads the store's snapshot,
+//! `Fault` and the node is never told, so nothing compacts. A state machine that answers
+//! `SnapshotLater` is done with it in its own time: `snapshot_finish` saves what it has written
+//! as of then, and the log is not compacted before. `init` loads the store's snapshot,
 //! restores the state machine from it and replays only `(snapshot.index, commit]`. The install
 //! path (item 5) runs `save_snapshot` in the persist phase, `send_snapshot` by loading the stored
 //! record and sending it as `install_snapshot` (a missing or different record is `StoreCorrupt`),
@@ -307,6 +309,37 @@ pub const Driver = struct {
         }
     }
 
+    /// The snapshot that is still to come from a state machine that said `SnapshotLater`, or null.
+    /// It is not wanted any more once a leader's snapshot has taken its place.
+    pub fn snapshot_awaited(driver: *Driver) ?log.Base {
+        assert(!driver.stopped);
+        const due = driver.node.snapshot_awaited() orelse return null;
+        return due.snapshot;
+    }
+
+    /// Saves `data`, the state as of `snapshot_awaited`, which must not be null, and compacts the
+    /// log. `StoreFull` and every other error stop the driver.
+    pub fn snapshot_finish(driver: *Driver, io: Io, data: []const u8) Fault!void {
+        _ = io;
+        assert(!driver.stopped);
+        driver.reads_done_len = 0;
+        errdefer driver.stopped = true;
+        if (data.len > driver.snapshot_buffer.len) return error.SnapshotTooLarge;
+        const due = driver.node.snapshot_awaited().?;
+        try driver.snapshot_store(&due, data);
+    }
+
+    /// Nothing comes of `snapshot_awaited`, which must not be null. The node soon asks for a new
+    /// one.
+    pub fn snapshot_abandon(driver: *Driver) void {
+        assert(!driver.stopped);
+        driver.reads_done_len = 0;
+        const index = driver.node.snapshot_awaited().?.snapshot.index;
+        const input: raft.Input = .{ .snapshot_abandoned = index };
+        const effects = driver.node.step(input) catch unreachable; // proof: `index` is pending.
+        assert(effects.items.len == 0);
+    }
+
     /// Runs a `snapshot_due`: the state machine into `snapshot_buffer`, `save_snapshot`, `sync`,
     /// then `snapshot_saved` to the node. Precondition: nothing is unsynced and `due` is the last
     /// effect of the step (it borrows node storage that `snapshot_saved` is allowed to move).
@@ -314,26 +347,31 @@ pub const Driver = struct {
         assert(!driver.stopped);
         assert(due.snapshot.index != .zero);
         assert(due.snapshot.term != .zero);
-        const store = driver.deps.store;
         var writer = std.Io.Writer.fixed(driver.snapshot_buffer);
 
         driver.deps.state_machine.snapshot(&writer) catch |err| switch (err) {
             error.WriteFailed => return error.SnapshotTooLarge,
             error.StateMachineFailed => return error.StateMachineFailed,
+            error.SnapshotLater => return,
         };
         writer.flush() catch |err| switch (err) {
             error.WriteFailed => return error.SnapshotTooLarge,
         };
+        try driver.snapshot_store(due, writer.buffered());
+    }
+
+    fn snapshot_store(driver: *Driver, due: *const raft.SnapshotDue, data: []const u8) Fault!void {
+        const store = driver.deps.store;
         const snapshot: types.Snapshot = .{
             .index = due.snapshot.index,
             .term = due.snapshot.term,
-            .data = writer.buffered(),
+            .data = data,
         };
         const index = due.snapshot.index;
         try store.save_snapshot(&snapshot, &due.configuration);
         try store.sync();
 
-        // The node emitted `due` for exactly `index` and none was confirmed since, so no
+        // The node awaits exactly `index` and none was confirmed since, so no
         // `StepError` applies to `snapshot_saved`.
         const input: raft.Input = .{ .snapshot_saved = index };
         const confirmed = driver.node.step(input) catch unreachable; // proof: see above.

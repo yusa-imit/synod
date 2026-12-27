@@ -260,6 +260,11 @@ pub const Node = struct {
                 assert(node.effects_len == 0);
                 return .{ .items = node.effects[0..0] };
             },
+            .snapshot_abandoned => |index| {
+                try snapshot_module.abandoned(node, index);
+                assert(node.effects_len == 0);
+                return .{ .items = node.effects[0..0] };
+            },
         }
         commit_module.apply_ready(node); // After every send, before any `leader_changed`.
         reconfigure.step_end(node); // A removed leader steps down once the change committed.
@@ -285,6 +290,12 @@ pub const Node = struct {
             .configuration_index = node.configuration_index,
             .reads_pending = node.reads.len,
         };
+    }
+
+    /// The snapshot that the node waits for, or null: the last `snapshot_due`, until it is saved,
+    /// abandoned, or a leader's snapshot has taken its place. Borrowed until the next `step()`.
+    pub fn snapshot_awaited(node: *Node) ?SnapshotDue {
+        return snapshot_module.awaited(node);
     }
 
     /// The configuration in force (it takes effect on append); borrowed until the next step.

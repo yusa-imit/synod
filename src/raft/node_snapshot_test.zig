@@ -425,6 +425,38 @@ test "snapshot policy: a wrong index is SnapshotUnexpected and the due stays pen
     try testing.expectEqual(idx(3), h.node().log.base.index);
 }
 
+test "snapshot policy: an abandoned due is forgotten and the next step names a new one" {
+    var h: Harness = undefined;
+    try h.init(config_of(16, 4, 1), &lone, 1);
+    defer h.deinit();
+    try h.elect();
+    const node = h.node();
+    try testing.expectEqual(null, node.snapshot_awaited());
+    for (1..6) |n| _ = try h.propose(@intCast(n)); // applied 6: due pending since 4
+    const due = node.snapshot_awaited().?;
+    try testing.expectEqual(idx(4), due.snapshot.index);
+    const voters = lone.configuration.voters;
+    try testing.expectEqualSlices(types.NodeId, voters, due.configuration.voters);
+    const status = node.status();
+
+    for ([_]u64{ 0, 3, 6 }) |wrong| {
+        const result = node.step(.{ .snapshot_abandoned = idx(wrong) });
+        try testing.expectError(error.SnapshotUnexpected, result);
+    }
+    const effects = try node.step(.{ .snapshot_abandoned = idx(4) });
+    try testing.expectEqual(@as(usize, 0), effects.items.len);
+    h.pending = null;
+    try testing.expectEqual(null, node.snapshot_awaited());
+    try expect_unchanged(&h, status, idx(0));
+    try testing.expectError(
+        error.SnapshotUnexpected,
+        node.step(.{ .snapshot_abandoned = idx(4) }),
+    );
+
+    _ = try h.propose(7);
+    try testing.expectEqual(idx(7), node.snapshot_awaited().?.snapshot.index);
+}
+
 test "snapshot policy: a repeated snapshot_saved is SnapshotUnexpected, nothing compacts twice" {
     var h: Harness = undefined;
     try h.init(config_of(16, 4, 1), &lone, 1);

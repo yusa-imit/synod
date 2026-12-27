@@ -258,7 +258,10 @@ pub const StateMachine = struct {
 
     /// Local fault: fail-stop, the caller stops using this instance.
     pub const ApplyError = error{StateMachineFailed};
-    pub const SnapshotError = std.Io.Writer.Error || error{StateMachineFailed};
+    /// `SnapshotLater`: the state as of now is held, and its stream comes with
+    /// `Driver.snapshot_finish` when it is written, or `Driver.snapshot_abandon` says that it does
+    /// not. Meanwhile entries are applied.
+    pub const SnapshotError = std.Io.Writer.Error || error{ StateMachineFailed, SnapshotLater };
     pub const RestoreError = std.Io.Reader.Error ||
         error{ StateMachineSnapshotInvalid, StateMachineFailed };
 

@@ -48,6 +48,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- A state machine may take its time with a snapshot: it answers `SnapshotLater`, writes the state
+  while the node goes on, and hands it over with `Driver.snapshot_finish`, or says with
+  `snapshot_abandon` that nothing came of it. The simulator does so for three of seven seeds.
 - `synod.host.Host` runs a node in a task of its own for all tasks of a program: `append` a record,
   `wait` until a majority has it, `read_barrier` before a read. What is appended while the disk is
   busy goes down together (`docs/adr/0012-host.md`).
