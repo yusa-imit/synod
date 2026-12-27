@@ -55,6 +55,8 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `zig build sim -Dlike=zoltraak` sweeps with the settings with which zoltraak runs synod: its
+  timeouts, windows and parts of the log, long entries and short ones. CI and the nightly run do.
 - `Options.ahead` of the host is for an application that does something first and appends what it has
   changed then, as a database has to: `admission`, `append_now`, `position_now`. If a later leader
   does not have it, the host starts the application again from the last snapshot and the log

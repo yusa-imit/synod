@@ -1,14 +1,15 @@
 //! tools/sim.zig — the seed sweep behind `zig build sim` (plan 004 item 7).
 //!
-//! `zig build sim [-Dseeds=N] [-Dseed=S] [-Dseed_start=S] [-Dplant=NAME] [-Djobs=J]` runs
-//! `Simulation` over `N` consecutive seeds (default 1000) of the stress preset: 3 or 5 nodes, a
-//! lossy duplicating network, seeded crashes (some torn), partitions and proposals, logs that
+//! `zig build sim [-Dseeds=N] [-Dseed=S] [-Dseed_start=S] [-Dplant=NAME] [-Dlike=NAME] [-Djobs=J]`
+//! runs `Simulation` over `N` consecutive seeds (default 1000) of the stress preset: 3 or 5 nodes,
+//! a lossy duplicating network, seeded crashes (some torn), partitions and proposals, logs that
 //! are compacted into snapshots, 10 s of virtual time per seed. A failing seed stops the sweep:
 //! the `Report` of the lowest one goes to stderr with the replay command and the process exits
 //! 1. So does a sweep in which a fault or a snapshot path never ran (`Summary.unused`): it would
 //! be green for the wrong reason. `-Dseed=S` replays exactly one seed.
 //!
 //! `-Dplant=NAME` plants a fault (`sim.Plant`) to prove the sweep bites: it must fail.
+//! `-Dlike=NAME` takes the settings with which an application runs synod (`Like`).
 //!
 //! Threads: `jobs` workers (one per CPU by default) take the seeds in ascending order. Each seed
 //! is a simulation of its own, so the outcome does not depend on how many there are.
@@ -33,6 +34,23 @@ pub const seeds_count_default: u64 = 1000;
 /// election timeout. Nearly all need less than a second.
 pub const settle_ms_max: u64 = 10_000;
 
+/// Whose settings the nodes have.
+pub const Like = enum {
+    /// Those of `stress_options`: short timeouts and small logs, so that much goes wrong.
+    stress,
+    /// Those of zoltraak (`src/group.zig` there), see `like_zoltraak`.
+    zoltraak,
+
+    /// Its timeouts are ten times as long as those of the stress preset, and more has to happen
+    /// before a log gives way to a snapshot.
+    fn duration_ms(like: Like) u64 {
+        return switch (like) {
+            .stress => duration_ms_default,
+            .zoltraak => 6 * duration_ms_default,
+        };
+    }
+};
+
 /// The most workers a sweep has.
 pub const jobs_max: u32 = 64;
 
@@ -47,6 +65,7 @@ pub const Config = struct {
     seeds_count: u64,
     /// A fault the sweep plants; `.none` for an honest sweep.
     plant: sim.Plant,
+    like: Like = .stress,
     /// Virtual milliseconds simulated per seed, at least 1.
     duration_ms: u64,
     /// Seeds that run at the same time, within `1..=jobs_max`; null for one per CPU.
@@ -57,6 +76,7 @@ pub const ParseError = error{
     ArgsTooMany,
     FlagUnknown,
     JobsInvalid,
+    LikeUnknown,
     PlantUnknown,
     SeedsCountZero,
     ValueInvalid,
@@ -116,9 +136,9 @@ pub const Outcome = union(enum) {
     failed: sim.Report,
 };
 
-/// Parses `--seeds=N`, `--seed=S` (one seed), `--seed-start=S`, `--plant=NAME`, `--jobs=J`;
-/// `args` excludes the program name. A flag may appear once, `--seed` excludes `--seeds`, and the
-/// window must fit in a `u64`.
+/// Parses `--seeds=N`, `--seed=S` (one seed), `--seed-start=S`, `--plant=NAME`, `--jobs=J`,
+/// `--like=NAME`; `args` excludes the program name. A flag may appear once, `--seed` excludes
+/// `--seeds`, and the window must fit in a `u64`.
 pub fn parse_args(args: []const []const u8) ParseError!Config {
     if (args.len > flags_count) return error.ArgsTooMany;
     var config: Config = .{
@@ -148,6 +168,10 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
                 if (jobs == 0 or jobs > jobs_max) return error.JobsInvalid;
                 config.jobs = @intCast(jobs);
             },
+            .like => {
+                config.like = std.meta.stringToEnum(Like, value) orelse return error.LikeUnknown;
+                config.duration_ms = config.like.duration_ms();
+            },
         }
     }
     if (seen[@backingInt(Flag.seeds)] and seen[@backingInt(Flag.seed)]) {
@@ -163,13 +187,13 @@ pub fn parse_args(args: []const []const u8) ParseError!Config {
 }
 
 /// The flags; `parse_args` marks each seen by its ordinal.
-const Flag = enum(u8) { seeds, seed, seed_start, plant, jobs };
+const Flag = enum(u8) { seeds, seed, seed_start, plant, jobs, like };
 
 const flags_count = @typeInfo(Flag).@"enum".field_names.len;
 
 /// Prefix of each flag, indexed by `Flag`; the value follows it.
 const flag_prefixes = [flags_count][]const u8{
-    "--seeds=", "--seed=", "--seed-start=", "--plant=", "--jobs=",
+    "--seeds=", "--seed=", "--seed-start=", "--plant=", "--jobs=", "--like=",
 };
 
 fn flag_of(arg: []const u8) ?Flag {
@@ -229,6 +253,45 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     return options;
 }
 
+/// `stress_options` with the settings that zoltraak has for `raft-timeout` 1000 and `raft-log-size`
+/// 64mb. Its log has 2^17 slots and room for 512 entries of the greatest length. Here it has 2^10
+/// slots, of which the same parts make a snapshot due and stay, and room for the same number of the
+/// longest entries, which every other pair of seeds has. All reads are by ReadIndex. The network is
+/// that of the stress preset, or one where an answer takes longer than a heartbeat.
+pub fn like_zoltraak(seed: u64, plant: sim.Plant) sim.Options {
+    var options = stress_options(seed, plant);
+    const raft = &options.raft;
+    options.tick_ms = 50;
+    raft.election_ticks = 20;
+    raft.heartbeat_ticks = 2;
+    raft.voters_max = 7;
+    raft.inflight_max = 64;
+    raft.reads_max = 64;
+    raft.message_limits.entries_max = 16;
+    raft.log_entries_max = 1 << 10;
+    raft.log_bytes_max = 512 * raft.message_limits.entry_bytes_max;
+    options.workload.reads = .index;
+    if (raft.snapshot_entries_min > 0) {
+        raft.snapshot_entries_min = raft.log_entries_max / 4 * 3;
+        raft.snapshot_trailing = raft.log_entries_max / 16;
+        options.settle_ms_max = 10 * options.settle_ms_max;
+    }
+    const long: u8 = @intCast(@min(raft.message_limits.entry_bytes_max, std.math.maxInt(u8)));
+    options.proposals = .{
+        .interval_ms_max = 20,
+        .data_bytes = if (seed / 2 % 2 == 0) long else 2,
+    };
+    if (seed / 2 % 4 == 3) options.network.delay_ms_max = 120;
+    options.workload.op_interval_ms_max = 600;
+    options.faults.fault_interval_ms_max = 3000;
+    options.faults.down_ms_max = 4000;
+    options.faults.partition_ms_max = 8000;
+    if (options.changes.interval_ms_max > 0) options.changes.interval_ms_max = 6000;
+    options.events_max = 4_000_000;
+    options.chosen_entries_max = 1 << 14;
+    return options;
+}
+
 /// What the workers of one sweep share.
 const Sweep = struct {
     io: Io,
@@ -248,7 +311,11 @@ const Sweep = struct {
         for (0..config.seeds_count) |_| {
             const offset = sweep.next.fetchAdd(1, .monotonic);
             if (offset >= sweep.failed.load(.monotonic)) break;
-            const options = stress_options(config.seed_first + offset, config.plant);
+            const seed = config.seed_first + offset;
+            const options = switch (config.like) {
+                .stress => stress_options(seed, config.plant),
+                .zoltraak => like_zoltraak(seed, config.plant),
+            };
             var report: sim.Report = undefined;
             const run = sim.run_seed(sweep.io, sweep.gpa, &options, config.duration_ms, &report);
             const stats = run catch {
@@ -336,6 +403,7 @@ pub fn write_outcome(out: *Io.Writer, config: *const Config, outcome: *const Out
             });
             try out.print("sim: replay: zig build sim -Dseed={d}", .{report.seed});
             if (config.plant != .none) try out.print(" -Dplant={s}", .{@tagName(config.plant)});
+            if (config.like != .stress) try out.print(" -Dlike={s}", .{@tagName(config.like)});
             try out.print("\n", .{});
         },
     }
@@ -412,10 +480,11 @@ test "parse_args: every error variant is provoked" {
     try testing.expectError(error.ValueInvalid, parse_args(&.{ "--seeds=1", "--seeds=2" }));
     try testing.expectError(error.ValueInvalid, parse_args(&.{ "--seed=1", "--seeds=2" }));
     try testing.expectError(error.PlantUnknown, parse_args(&.{"--plant=nope"}));
+    try testing.expectError(error.LikeUnknown, parse_args(&.{"--like=redis"}));
     try testing.expectError(error.SeedsCountZero, parse_args(&.{"--seeds=0"}));
     try testing.expectError(error.JobsInvalid, parse_args(&.{"--jobs=0"}));
     try testing.expectError(error.JobsInvalid, parse_args(&.{"--jobs=65"}));
-    try testing.expectError(error.ArgsTooMany, parse_args(&.{ "a", "b", "c", "d", "e", "f" }));
+    try testing.expectError(error.ArgsTooMany, parse_args(&.{ "a", "b", "c", "d", "e", "f", "g" }));
     try testing.expectError(error.WindowOverflow, parse_args(&.{
         "--seed-start=18446744073709551615",
         "--seeds=2",

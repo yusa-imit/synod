@@ -35,3 +35,12 @@ jobs:
           start=$(( $(date -u +%s) / 86400 * SEEDS ))
           echo "seed window: start=$start seeds=$SEEDS plant=$PLANT"
           zig build sim -Dseeds="$SEEDS" -Dseed_start="$start" -Dplant="$PLANT" 2>&1 | tee sweep.log
+      - name: Sweep with the settings of zoltraak
+        if: ${{ (inputs.plant || 'none') == 'none' }}
+        env:
+          SEEDS: 2000
+        run: |
+          set -o pipefail
+          start=$(( $(date -u +%s) / 86400 * SEEDS ))
+          echo "seed window: start=$start seeds=$SEEDS"
+          zig build sim -Dseeds="$SEEDS" -Dseed_start="$start" -Dlike=zoltraak 2>&1 | tee like.log

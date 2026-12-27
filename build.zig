@@ -161,6 +161,7 @@ fn add_sim_step(
     const seed = b.option(u64, "seed", "Replay exactly this seed with `zig build sim`");
     const seed_start = b.option(u64, "seed_start", "First seed of the sweep (default 0)");
     const plant = b.option([]const u8, "plant", "Plant a fault the sweep must catch");
+    const like = b.option([]const u8, "like", "Whose settings the nodes have: stress or zoltraak");
     const jobs = b.option(u32, "jobs", "Seeds to run at the same time (default one per CPU)");
 
     const sim = b.addExecutable(.{
@@ -179,6 +180,7 @@ fn add_sim_step(
     if (seeds) |value| run_sim.addArg(b.fmt("--seeds={d}", .{value}));
     if (seed_start) |value| run_sim.addArg(b.fmt("--seed-start={d}", .{value}));
     if (plant) |value| run_sim.addArg(b.fmt("--plant={s}", .{value}));
+    if (like) |value| run_sim.addArg(b.fmt("--like={s}", .{value}));
     if (jobs) |value| run_sim.addArg(b.fmt("--jobs={d}", .{value}));
     const sim_step = b.step("sim", "Run the simulator over a window of seeds");
     sim_step.dependOn(&run_sim.step);
