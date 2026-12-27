@@ -35,9 +35,9 @@ const Term = types.Term;
 
 /// What the records are for.
 ///
-/// The host calls all of this but `Held` from the task of `Host.run`, and holds the lock of the
-/// application while it does. A task of the application that holds the lock must not wait for the
-/// host: `Host.append_now` never does.
+/// The host calls all of this but `Held` with the lock of the application held, one call after the
+/// other. A task of the application that holds the lock must not wait for the host:
+/// `Host.append_now` never does.
 pub const Application = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -70,11 +70,11 @@ pub const Application = struct {
         };
     };
 
-    fn enter(self: Application) void {
+    pub fn enter(self: Application) void {
         if (self.vtable.enter) |call| call(self.ptr);
     }
 
-    fn leave(self: Application) void {
+    pub fn leave(self: Application) void {
         if (self.vtable.leave) |call| call(self.ptr);
     }
 };
@@ -88,14 +88,16 @@ pub const Own = struct {
         /// Where all that this node has appended in its last term as a leader ends. Null if the
         /// application has done something since that could not be appended.
         appended: *const fn (*anyopaque) ?u64,
-        /// This node leads no more: nothing is appended from here on, and what could not be is
-        /// forgotten.
+        /// The application is not ahead any more: nothing is appended from here on, and what could
+        /// not be is forgotten.
         close: *const fn (*anyopaque) void,
     };
 };
 
 const magic = "synodsta";
 const header_size = 48;
+/// Where a header says how much of the stream the application has.
+const header_end_at = 32;
 
 pub const Machine = struct {
     application: Application,
@@ -118,7 +120,7 @@ pub const Machine = struct {
     own_applied: u64,
     /// A snapshot of another node took the place of some of the log, so `own_applied` is not all.
     own_skipped: bool,
-    /// What the snapshot that is being written needs of a stream, if it has not all been applied.
+    /// The stream that the application was in when a snapshot was begun.
     awaited: ?Awaited,
 
     /// Records of the stream of `term` that end at or before `end`.
@@ -127,7 +129,8 @@ pub const Machine = struct {
     /// All that this node appends.
     const end_open = std.math.maxInt(u64);
 
-    pub const Awaited = struct { term: Term, end: u64, lost: bool = false };
+    /// `last` is how much of the stream was in the log for good when a later term began.
+    pub const Awaited = struct { term: Term, last: ?u64 = null };
 
     pub fn init(
         machine: *Machine,
@@ -209,11 +212,9 @@ pub const Machine = struct {
 
     /// An entry of a later term is next, so nothing is added any more to the stream of `term`.
     fn stream_ends(machine: *Machine) StateMachine.ApplyError!void {
-        if (machine.awaited) |*awaited| {
-            const applied = if (awaited.term == machine.term) machine.records.offset() else 0;
-            if (applied < awaited.end) awaited.lost = true;
-            awaited.end = 0;
-        }
+        if (machine.awaited) |*awaited| if (awaited.last == null) {
+            awaited.last = if (awaited.term == machine.term) machine.records.offset() else 0;
+        };
         const have = machine.have;
         machine.have = have_nothing;
         if (have.end != end_open) return;
@@ -255,49 +256,54 @@ pub const Machine = struct {
         return error.SnapshotLater;
     }
 
-    /// Holds the application as it is now, and writes into `header` what has to be known to go on
-    /// from there. `awaited` is set. Null if it cannot be: the application has done something that
-    /// is in no log.
-    pub fn hold(
+    /// Writes into `header` what has to be known to go on from a snapshot of this index. `awaited`
+    /// is set. Returns how much of the stream the application has, or null if it is ahead: then it
+    /// may be held any time until its stream ends, and `header_end_set` says how much it had.
+    pub fn header_write(
         machine: *Machine,
         gpa: Allocator,
         header: *std.ArrayList(u8),
-    ) (StateMachine.ApplyError || Allocator.Error)!?Application.Held {
-        machine.enter();
-        defer machine.leave();
+    ) Allocator.Error!?u64 {
         const records = &machine.records;
         // A term begins with an entry that drops what is left of the last one.
         const ended = if (records.term == machine.term) records.ended else 0;
         const partial = if (records.term == machine.term) records.partial.items else "";
-        var end = if (machine.have.term == machine.term) machine.have.end else 0;
-        if (end == end_open) {
-            const own = machine.own.?;
-            end = own.vtable.appended(own.ptr) orelse return null;
-        }
-        end = @max(end, ended);
+        const have = if (machine.have.term == machine.term) machine.have.end else 0;
+        const end: ?u64 = if (have == end_open) null else @max(have, ended);
         header.clearRetainingCapacity();
         try header.ensureTotalCapacity(gpa, header_size + partial.len);
         header.appendSliceAssumeCapacity(magic);
-        for ([_]u64{ machine.index, @backingInt(machine.term), ended, end, partial.len }) |number| {
+        const term = @backingInt(machine.term);
+        for ([_]u64{ machine.index, term, ended, end orelse 0, partial.len }) |number| {
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, number, .little);
             header.appendSliceAssumeCapacity(&bytes);
         }
         assert(header.items.len == header_size);
         header.appendSliceAssumeCapacity(partial);
-        const held = try machine.application.vtable.hold(machine.application.ptr);
-        machine.awaited = .{ .term = machine.term, .end = end };
-        return held;
+        machine.awaited = .{ .term = machine.term };
+        return end;
     }
 
-    /// Whether all that a snapshot of `hold` has is in the log for good, or null as long as nobody
-    /// knows.
-    pub fn held_is_safe(machine: *const Machine) ?bool {
+    pub fn header_end_set(header: []u8, end: u64) void {
+        assert(header.len >= header_size);
+        std.mem.writeInt(u64, header[header_end_at..][0..8], end, .little);
+    }
+
+    /// Holds the application as it is now.
+    pub fn hold(machine: *Machine) StateMachine.ApplyError!Application.Held {
+        machine.enter();
+        defer machine.leave();
+        return machine.application.vtable.hold(machine.application.ptr);
+    }
+
+    /// Whether all that a snapshot has is in the log for good, or null as long as nobody knows. It
+    /// has the stream up to `end`.
+    pub fn held_is_safe(machine: *const Machine, end: u64) ?bool {
         const awaited = &machine.awaited.?;
-        if (awaited.lost) return false;
-        if (awaited.end == 0) return true;
-        assert(awaited.term == machine.term); // Or `stream_ends` has said what became of it.
-        return if (machine.records.offset() >= awaited.end) true else null;
+        if (awaited.last) |last| return last >= end;
+        assert(awaited.term == machine.term); // Or `stream_ends` has said where it ended.
+        return if (machine.records.offset() >= end) true else null;
     }
 
     /// `StateMachine`. The stream is the name of a file.
