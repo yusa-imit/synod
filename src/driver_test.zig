@@ -955,13 +955,13 @@ test "driver: a leader refuses oversized and over-capacity proposals without wri
     try testing.expectError(error.ProposeTooLarge, leader.driver.propose(testing.io, &big));
     try expect_leader_untouched(leader, before);
 
-    const room: u32 = 6 - @as(u32, @intCast(@backingInt(before.last_index)));
-    for (0..room) |_| try leader.propose("abcd"); // Two of the eight slots stay free.
+    const room: u32 = 7 - @as(u32, @intCast(@backingInt(before.last_index)));
+    for (0..room) |_| try leader.propose("abcd"); // One of the eight slots stays free.
     const full = leader.status();
     leader.trace.len = 0;
     try testing.expectError(error.ProposeLogFull, leader.driver.propose(testing.io, "abcd"));
     try expect_leader_untouched(leader, full);
-    try testing.expectEqual(@as(u64, 6), @backingInt(full.last_index));
+    try testing.expectEqual(@as(u64, 7), @backingInt(full.last_index));
 }
 
 fn expect_leader_untouched(leader: *Peer, before: raft.Status) !void {

@@ -2,7 +2,13 @@
 //! clients write. In the end all three have the same lines, among them every one that a client was
 //! told is safe, once and in order, and none that one was told is lost.
 //!
-//!     journal-kill JOURNAL [KILLS]
+//!     journal-kill JOURNAL ahead|behind [KILLS]
+//!
+//! `ahead` is a journal that adds a line before it appends it (`--ahead yes`). It tells the writers
+//! which line of the journal theirs is, and that has to stay true too.
+//!
+//! Snapshots come every 64 entries, and now and then a node stays away for so long that it can only
+//! go on from a snapshot of another one.
 //!
 //! `kill -9` leaves what a process has written with the system, so this is about processes that die
 //! in the middle of anything, and about elections. Power cuts are for `disk_log_power_test.zig`.
@@ -13,6 +19,11 @@ const Io = std.Io;
 
 const nodes_count = 3;
 const writers_count = 6;
+/// Entries of the log between two snapshots.
+const snapshot_every = "64";
+/// So many lines are in more entries than the log keeps, for each writer waits for one line before
+/// it sends the next.
+const lines_away = (64 + 64 / 4 + 1) * writers_count;
 /// Longest that anything may take that has to happen.
 const patience_ms = 30_000;
 
@@ -22,8 +33,6 @@ const Node = struct {
     address: Io.net.IpAddress,
     argv: []const []const u8,
     child: ?std.process.Child = null,
-    /// Held by whoever starts or kills it.
-    mutex: Io.Mutex = .init,
 };
 
 const Cluster = struct {
@@ -61,6 +70,20 @@ const Cluster = struct {
             try cluster.io.sleep(.fromMilliseconds(5), .awake);
         }
         return error.NoLeader;
+    }
+
+    /// Waits until `node` has gone on from the snapshot of another one.
+    fn restored_wait(cluster: *Cluster, node: *const Node) !void {
+        const start_ms = now_ms(cluster.io);
+        while (now_ms(cluster.io) - start_ms < patience_ms) {
+            try cluster.io.sleep(.fromMilliseconds(5), .awake);
+            var client: Client = undefined;
+            client.open(cluster.io, node) catch continue;
+            defer client.close();
+            const line = client.ask("status") catch continue;
+            if (!std.mem.endsWith(u8, line, " restored=0")) return;
+        }
+        return error.NothingRestored;
     }
 
     fn safe_wait(cluster: *Cluster, more: u64) !void {
@@ -115,7 +138,12 @@ const Writer = struct {
     /// What became of each line, as far as it was told.
     fates: std.ArrayList(Fate) = .empty,
 
-    const Fate = enum { safe, lost, unknown };
+    const Fate = union(enum) {
+        /// Which line of the journal it is, or zero if that was not told.
+        safe: u64,
+        lost,
+        unknown,
+    };
 
     fn run(writer: *Writer, cluster: *Cluster) !void {
         const io = cluster.io;
@@ -142,7 +170,10 @@ const Writer = struct {
                 writer.lines,
             });
             const fate: Fate = if (client.ask(text)) |said| fate: {
-                if (std.mem.eql(u8, said, "ok")) break :fate .safe;
+                if (std.mem.eql(u8, said, "ok")) break :fate .{ .safe = 0 };
+                if (std.mem.startsWith(u8, said, "ok ")) {
+                    break :fate .{ .safe = try std.fmt.parseInt(u64, said[3..], 10) };
+                }
                 if (std.mem.eql(u8, said, "error NotLeader")) return;
                 if (std.mem.eql(u8, said, "error RecordLost")) break :fate .lost;
                 break :fate .unknown;
@@ -165,8 +196,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 2) return error.Usage;
-    const kills = if (args.len > 2) try std.fmt.parseInt(u32, args[2], 10) else 100;
+    if (args.len < 3) return error.Usage;
+    const ahead = std.mem.eql(u8, args[2], "ahead");
+    if (!ahead and !std.mem.eql(u8, args[2], "behind")) return error.Usage;
+    const kills = if (args.len > 3) try std.fmt.parseInt(u32, args[3], 10) else 100;
     var seed: u64 = undefined;
     io.random(std.mem.asBytes(&seed));
     var prng = std.Random.DefaultPrng.init(seed);
@@ -175,7 +208,7 @@ pub fn main(init: std.process.Init) !void {
     const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/journal-{x}", .{seed});
     const cluster = try arena.create(Cluster);
     cluster.* = .{ .io = io, .gpa = init.gpa, .nodes = undefined };
-    try nodes_set(cluster, arena, args[1], root);
+    try nodes_set(cluster, arena, args[1], ahead, root);
     for (&cluster.nodes) |*node| try cluster.start(node);
     defer for (&cluster.nodes) |*node| if (node.child != null) cluster.kill(node) catch {};
     errdefer std.debug.print("the logs of the nodes stay in {s}\n", .{root});
@@ -197,18 +230,23 @@ pub fn main(init: std.process.Init) !void {
         const other = &cluster.nodes[leader.number % nodes_count];
         const both = turn % 10 == 9;
         if (both) try cluster.kill(other);
-        if (random.boolean()) {
+        const away = turn % 10 == 4;
+        if (away) {
+            try cluster.safe_wait(lines_away);
+        } else if (random.boolean()) {
             try io.sleep(.fromMilliseconds(@intCast(random.uintLessThan(u32, 300))), .awake);
         }
         try cluster.start(leader);
         if (both) try cluster.start(other);
+        if (away) try cluster.restored_wait(leader);
     }
     try cluster.safe_wait(100);
     const lasted_ms = now_ms(io) - start_ms;
     cluster.stopping.store(true, .monotonic);
     for (&tasks) |*task| try task.await(io);
     const lines = try check(cluster, &writers);
-    std.debug.print("{d} kills in {d} s: {d} lines, {d} of them known to be safe\n", .{
+    std.debug.print("{s}: {d} kills in {d} s: {d} lines, {d} of them known to be safe\n", .{
+        args[2],
         kills,
         lasted_ms / 1000,
         lines,
@@ -218,7 +256,13 @@ pub fn main(init: std.process.Init) !void {
     try Io.Dir.cwd().deleteTree(io, root);
 }
 
-fn nodes_set(cluster: *Cluster, arena: Allocator, exe: []const u8, root: []const u8) !void {
+fn nodes_set(
+    cluster: *Cluster,
+    arena: Allocator,
+    exe: []const u8,
+    ahead: bool,
+    root: []const u8,
+) !void {
     // Ports that are free now, and with all likelihood still are when the nodes ask for them.
     var ports: [2 * nodes_count]u16 = undefined;
     var servers: [2 * nodes_count]Io.net.Server = undefined;
@@ -250,6 +294,10 @@ fn nodes_set(cluster: *Cluster, arena: Allocator, exe: []const u8, root: []const
                 try std.fmt.allocPrint(arena, "127.0.0.1:{d}", .{port}),
                 "--peers",
                 peers,
+                "--ahead",
+                if (ahead) "yes" else "no",
+                "--snapshot-every",
+                snapshot_every,
             }),
         };
     }
@@ -303,7 +351,11 @@ fn check(cluster: *Cluster, writers: []const Writer) !u64 {
         const number = try std.fmt.parseInt(u32, line[dash + 1 ..], 10);
         if (number < next[writer]) return error.LineTwiceOrOutOfOrder;
         try missing_check(&writers[writer], next[writer], number);
-        if (writers[writer].fates.items[number] == .lost) return error.LostLineFound;
+        switch (writers[writer].fates.items[number]) {
+            .safe => |place| if (place != 0 and place != count + 1) return error.LineMoved,
+            .lost => return error.LostLineFound,
+            .unknown => {},
+        }
         next[writer] = number + 1;
     }
     for (writers, next) |*writer, first| try missing_check(writer, first, writer.lines);

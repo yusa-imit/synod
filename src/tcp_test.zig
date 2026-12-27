@@ -16,6 +16,7 @@ const wire = @import("wire.zig");
 const Entry = types.Entry;
 const Message = types.Message;
 const NodeId = types.NodeId;
+const SnapshotFile = interfaces.SnapshotFile;
 const Transport = tcp.Transport;
 
 const io = testing.io;
@@ -71,9 +72,62 @@ const Inbox = struct {
     disorder: bool = false,
     /// While set, `receive` does not return.
     busy: bool = false,
+    /// While set, `file_receive` reads nothing.
+    files_busy: bool = false,
+    /// Whether it takes files.
+    files: bool = false,
+    /// The file that arrived last, and how many did.
+    file_index: u64 = 0,
+    file_count: u32 = 0,
 
     fn receiver(inbox: *Inbox) tcp.Receiver {
-        return .{ .ptr = inbox, .vtable = &.{ .receive = receive } };
+        return .{ .ptr = inbox, .vtable = if (inbox.files) &.{
+            .receive = receive,
+            .file_wanted = file_wanted,
+            .file_receive = file_receive,
+        } else &.{ .receive = receive } };
+    }
+
+    fn file_wanted(ptr: *anyopaque, file: *const SnapshotFile) bool {
+        const inbox: *Inbox = @ptrCast(@alignCast(ptr));
+        inbox.mutex.lockUncancelable(io);
+        defer inbox.mutex.unlock(io);
+        return file.index != inbox.file_index;
+    }
+
+    fn file_receive(
+        ptr: *anyopaque,
+        _: Io,
+        file: *const SnapshotFile,
+        reader: *Io.Reader,
+    ) (tcp.Receiver.FileError || Io.Cancelable)!void {
+        const inbox: *Inbox = @ptrCast(@alignCast(ptr));
+        try inbox.wait_idle();
+        var hasher = std.hash.XxHash64.init(0);
+        var size: u64 = 0;
+        while (reader.peekGreedy(1)) |some| {
+            hasher.update(some);
+            size += some.len;
+            reader.toss(some.len);
+        } else |err| if (err != error.EndOfStream) return error.FileRefused;
+        if (size != file.size or hasher.final() != file.hash) return error.FileRefused;
+        inbox.mutex.lockUncancelable(io);
+        defer inbox.mutex.unlock(io);
+        inbox.file_index = file.index;
+        inbox.file_count += 1;
+    }
+
+    fn wait_idle(inbox: *Inbox) Io.Cancelable!void {
+        try inbox.mutex.lock(io);
+        defer inbox.mutex.unlock(io);
+        while (inbox.files_busy) try inbox.changed.wait(io, &inbox.mutex);
+    }
+
+    fn set_files_busy(inbox: *Inbox, busy: bool) void {
+        inbox.mutex.lockUncancelable(io);
+        defer inbox.mutex.unlock(io);
+        inbox.files_busy = busy;
+        inbox.changed.broadcast(io);
     }
 
     fn receive(ptr: *anyopaque, _: Io, message: *const Message) Io.Cancelable!void {
@@ -123,6 +177,11 @@ const Station = struct {
 
     fn init(station: *Station, options: *const tcp.Options, port: u16) !void {
         station.inbox = .{};
+        return station.init_again(options, port);
+    }
+
+    /// With the inbox as it is.
+    fn init_again(station: *Station, options: *const tcp.Options, port: u16) !void {
         const address: net.IpAddress = .{ .ip4 = .loopback(port) };
         // The port is asked for again right after it was given back.
         station.server = try address.listen(io, .{ .reuse_address = port != 0 });
@@ -382,6 +441,7 @@ test "tcp: bytes that are no messages end their connection and nothing else" {
         .cluster = cluster,
         .from = node_of(3),
         .to = node_of(2),
+        .kind = .messages,
     });
     var prng = std.Random.DefaultPrng.init(0x7c9);
     const random = prng.random();
@@ -447,6 +507,7 @@ test "tcp: what a node sent over its last connection arrives before the rest" {
         .cluster = cluster,
         .from = node_of(1),
         .to = node_of(2),
+        .kind = .messages,
     });
     var bytes: [512]u8 = undefined;
     @memcpy(bytes[0..hello.len], &hello);
@@ -601,4 +662,122 @@ test "tcp: stops at any moment, and starts again" {
     // What an older connection had brought came before what a newer one did.
     try testing.expect(!one.inbox.disorder);
     try testing.expect(!two.inbox.disorder);
+}
+
+/// A file of `size` bytes, in memory.
+const Made = struct {
+    bytes: []u8,
+    file: SnapshotFile,
+
+    fn init(index: u64, size: usize) !Made {
+        const bytes = try gpa.alloc(u8, size);
+        for (bytes, 0..) |*byte, at| byte.* = @truncate((at *% 0x9e37_79b9) >> 7);
+        const hash = std.hash.XxHash64.hash(0, bytes);
+        return .{ .bytes = bytes, .file = .{ .index = index, .size = size, .hash = hash } };
+    }
+
+    fn deinit(made: *const Made) void {
+        gpa.free(made.bytes);
+    }
+
+    fn send(made: *const Made, station: *Station, to: u64) !void {
+        var reader = Io.Reader.fixed(made.bytes);
+        return station.transport.file_send(node_of(to), &made.file, &reader);
+    }
+};
+
+test "tcp: a file arrives as it was, while the messages go on" {
+    var one: Station = undefined;
+    try one.init(&options_of(1), 0);
+    defer one.deinit();
+    var two: Station = undefined;
+    two.inbox = .{ .files = true };
+    try two.init_again(&options_of(2), 0);
+    defer two.deinit();
+    try one.transport.peer_set(node_of(2), two.address_of());
+    var round = try one.reach(1, 2, &two.inbox, 1);
+
+    // None, one byte, one more than the buffer of a connection, and many of those.
+    for ([_]usize{ 0, 1, 300 * 1024 + 1, 5_000_000 }, 1..) |size, index| {
+        const made = try Made.init(index, size);
+        defer made.deinit();
+        try made.send(&one, 2);
+        try testing.expectEqual(index, two.inbox.file_index);
+        try testing.expectEqual(index, two.inbox.file_count);
+        // It is there already.
+        var reader = Io.Reader.fixed("");
+        try one.transport.file_send(node_of(2), &made.file, &reader);
+        try testing.expectEqual(index, two.inbox.file_count);
+    }
+
+    // The file waits for the other side, and nothing else does.
+    const made = try Made.init(9, 5_000_000);
+    defer made.deinit();
+    two.inbox.files_busy = true;
+    var sending = try io.concurrent(Made.send, .{ &made, &one, 2 });
+    defer sending.cancel(io) catch {};
+    round = try one.reach(1, 2, &two.inbox, round);
+    try testing.expectEqual(@as(u32, 4), two.inbox.file_count);
+    two.inbox.set_files_busy(false);
+    try sending.await(io);
+    try testing.expectEqual(@as(u64, 9), two.inbox.file_index);
+}
+
+test "tcp: a file that does not arrive is an error, and the next one does" {
+    var one: Station = undefined;
+    try one.init(&options_of(1), 0);
+    defer one.deinit();
+    var two: Station = undefined;
+    two.inbox = .{ .files = true };
+    try two.init_again(&options_of(2), 0);
+    defer two.deinit();
+    // This one takes no files.
+    var three: Station = undefined;
+    try three.init(&options_of(3), 0);
+    defer three.deinit();
+    const made = try Made.init(1, 3_000_000);
+    defer made.deinit();
+    const failure = error.FileNotDelivered;
+    // Nobody knows where that node is.
+    try testing.expectError(failure, made.send(&one, 2));
+    try one.transport.peer_set(node_of(2), two.address_of());
+    try one.transport.peer_set(node_of(3), three.address_of());
+    try testing.expectError(failure, made.send(&one, 3));
+    // The node there is another one.
+    try one.transport.peer_set(node_of(4), two.address_of());
+    try testing.expectError(failure, made.send(&one, 4));
+
+    // It is shorter than it should be, then not what it should be.
+    var short = Io.Reader.fixed(made.bytes[0 .. made.bytes.len - 1]);
+    try testing.expectError(failure, one.transport.file_send(node_of(2), &made.file, &short));
+    made.bytes[1_234_567] ^= 1;
+    try testing.expectError(failure, made.send(&one, 2));
+    made.bytes[1_234_567] ^= 1;
+
+    // Neither side waits for the other for ever.
+    two.inbox.set_files_busy(true);
+    try testing.expectError(failure, made.send(&one, 2));
+    two.inbox.set_files_busy(false);
+    try testing.expectEqual(@as(u32, 0), two.inbox.file_count);
+    try made.send(&one, 2);
+    try testing.expectEqual(@as(u32, 1), two.inbox.file_count);
+
+    // The transport stops meanwhile, and starts again.
+    for ([_]*Station{ &one, &two }, 2..) |station, index| {
+        const next = try Made.init(index, 5_000_000);
+        defer next.deinit();
+        two.inbox.set_files_busy(true);
+        var sending = try io.concurrent(Made.send, .{ &next, &one, 2 });
+        defer sending.cancel(io) catch {};
+        try socket.timeout_of(20).sleep(io);
+        station.transport.stop();
+        try testing.expectError(failure, sending.await(io));
+        two.inbox.set_files_busy(false);
+        try station.transport.start(&station.server, station.inbox.receiver());
+        try next.send(&one, 2);
+        try testing.expectEqual(index, two.inbox.file_index);
+    }
+    one.transport.stop();
+    try testing.expectError(failure, made.send(&one, 2));
+    try one.transport.start(&one.server, one.inbox.receiver());
 }

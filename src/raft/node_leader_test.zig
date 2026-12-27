@@ -779,8 +779,8 @@ test "leader: a full byte arena or slot table is ProposeLogFull with nothing sen
     try slots.init_fixed(testing.allocator, config, &fresh, low);
     defer slots.deinit(testing.allocator);
     _ = try elect(&slots, 3);
-    // 6 of 8 slots, zero bytes each: a quarter stays free for the first entry of a new leader.
-    for (0..5) |_| _ = try propose(&slots, "");
+    // 7 of 8 slots, zero bytes each: one stays free for the first entry of a new leader.
+    for (0..6) |_| _ = try propose(&slots, "");
     try expect_rejected(&slots, "", error.ProposeLogFull);
 }
 
@@ -801,8 +801,8 @@ test "leader: a log that runs full of uncommitted entries drops its tail, and sa
 
     _ = try elect(&rig, 3); // Nobody accepts an entry from now on.
     try testing.expectEqual(idx(5), rig.node.status().last_index);
-    _ = try propose(&rig, "");
-    const last = try propose(&rig, ""); // 2 .. 7: six of eight slots.
+    for (0..2) |_| _ = try propose(&rig, "");
+    const last = try propose(&rig, ""); // 2 .. 8: seven of eight slots.
     try testing.expectEqual(@as(u32, 0), fixtures.count_effects(last, .snapshot_due));
     try expect_rejected(&rig, "", error.ProposeLogFull);
     const next = try rig.node.step(.tick);

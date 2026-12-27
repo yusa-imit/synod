@@ -26,6 +26,7 @@ const Entry = types.Entry;
 const HardState = types.HardState;
 const Index = types.Index;
 const Message = types.Message;
+const NodeId = types.NodeId;
 const Snapshot = types.Snapshot;
 const Term = types.Term;
 
@@ -155,6 +156,69 @@ pub const Transport = struct {
         assert(header.to != .none);
         assert(header.from != header.to);
         self.vtable.send(self.ptr, message);
+    }
+};
+
+/// The file that a snapshot is in (ADR-013).
+pub const SnapshotFile = struct {
+    /// Of the last entry that it covers.
+    index: u64,
+    size: u64,
+    /// XXH64 of its bytes, with the seed 0.
+    hash: u64,
+};
+
+/// Carries the files of snapshots to other nodes, beside the messages.
+pub const FileTransport = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        send: *const fn (
+            ptr: *anyopaque,
+            to: NodeId,
+            file: *const SnapshotFile,
+            reader: *std.Io.Reader,
+        ) SendError!void,
+    };
+
+    /// `FileNotDelivered`: the node cannot be reached, or did not take it. It may be tried again.
+    pub const SendError = error{FileNotDelivered} || std.Io.Cancelable;
+
+    /// Builds a `FileTransport` over `impl` (`*T`, with a method `file_send`). `impl` must outlive
+    /// the result.
+    pub fn init(impl: anytype) FileTransport {
+        const T = comptime impl_type(@TypeOf(impl));
+        const params = &.{ NodeId, *const SnapshotFile, *std.Io.Reader };
+        comptime require_method(T, "file_send", params, SendError!void);
+        return .{ .ptr = impl, .vtable = &Static(T).vtable };
+    }
+
+    fn Static(comptime T: type) type {
+        return struct {
+            fn call_send(
+                ptr: *anyopaque,
+                to: NodeId,
+                file: *const SnapshotFile,
+                reader: *std.Io.Reader,
+            ) SendError!void {
+                return cast(T, ptr).file_send(to, file, reader);
+            }
+
+            const vtable: VTable = .{ .send = call_send };
+        };
+    }
+
+    /// Returns when `to` has all of `file` on its disk, be it that it had it before. `reader` gives
+    /// its bytes, and may be left half read. It may take long; one task calls it at a time.
+    pub fn send(
+        self: FileTransport,
+        to: NodeId,
+        file: *const SnapshotFile,
+        reader: *std.Io.Reader,
+    ) SendError!void {
+        assert(to != .none);
+        return self.vtable.send(self.ptr, to, file, reader);
     }
 };
 

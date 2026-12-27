@@ -298,6 +298,12 @@ pub const Node = struct {
         return snapshot_module.awaited(node);
     }
 
+    /// Whether the log has little room left, so that a snapshot is due however few entries it
+    /// covers.
+    pub fn log_is_tight(node: *const Node) bool {
+        return node_init.log_is_tight(node);
+    }
+
     /// The configuration in force (it takes effect on append); borrowed until the next step.
     pub fn configuration_current(node: *const Node) Configuration {
         assert(node.configuration.voters.len > 0);

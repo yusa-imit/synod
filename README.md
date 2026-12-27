@@ -23,7 +23,9 @@ for every change (`zig build sim -Dseeds=N`) and checks that it catches faults t
 `synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk, and `tcp.Transport` carries
 messages between machines. `host.Host` runs a node with all of these for a program: see
 `examples/journal.zig`, a journal on three machines. `zig build test-kill` kills its leader 100
-times while clients write, and no line that was said to be safe may be gone.
+times while clients write, and no line that was said to be safe may be gone. An application may do
+what a command says first and put what it has changed into the log, as a database has to, and
+snapshots are files that are written and sent while the node goes on (`docs/adr/0013-ahead-and-files.md`).
 
 Not there yet: lease reads, SWIM `membership`, `detector` and `clock`, which are stubs
 (`error.NotImplemented`). No program runs synod in production. Treat it as a pre-release consensus
@@ -75,7 +77,7 @@ exe.root_module.addImport("synod_strata", disk);
 ```bash
 zig build            # library + CLI
 zig build test       # unit tests
-zig build test-kill  # kill the leader of three processes 100 times
+zig build test-kill  # kill the leader of three processes 100 times, twice
 zig build examples   # examples/journal.zig → zig-out/bin/journal
 zig build bench      # benchmarks
 zig build docs       # API docs → zig-out/docs

@@ -4,7 +4,7 @@
 const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const assert = std.debug.assert;
+const files_module = @import("host/files.zig");
 const host_module = @import("host.zig");
 const interfaces = @import("interfaces.zig");
 const raft = @import("raft.zig");
@@ -35,11 +35,20 @@ fn node_of(number: u64) NodeId {
     return @fromBackingInt(number);
 }
 
+/// A directory for the files of node `id`.
+fn dir_of(tmp: *testing.TmpDir, id: u64) !std.Io.Dir {
+    var name: [20]u8 = undefined;
+    const path = try std.fmt.bufPrint(&name, "{d}", .{id});
+    return tmp.dir.createDirPathOpen(io, path, .{ .open_options = .{ .iterate = true } });
+}
+
 /// Keeps every record. The first 8 bytes of one are its number.
 const Journal = struct {
     numbers: std.ArrayList(u64) = .empty,
     /// Of all bytes of all records.
     sum: u64 = 0,
+    /// For the tasks of a writer that is ahead.
+    mutex: std.Io.Mutex = .init,
 
     fn deinit(journal: *Journal) void {
         journal.numbers.deinit(gpa);
@@ -47,10 +56,22 @@ const Journal = struct {
 
     fn application(journal: *Journal) host_module.Application {
         return .{ .ptr = journal, .vtable = &.{
+            .enter = enter,
+            .leave = leave,
             .apply = apply,
-            .snapshot = snapshot,
+            .hold = hold,
             .restore = restore,
         } };
+    }
+
+    fn enter(ptr: *anyopaque) void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.mutex.lockUncancelable(io);
+    }
+
+    fn leave(ptr: *anyopaque) void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.mutex.unlock(io);
     }
 
     fn apply(ptr: *anyopaque, record: []const u8) StateMachine.ApplyError!void {
@@ -60,18 +81,37 @@ const Journal = struct {
         journal.sum = std.hash.XxHash64.hash(journal.sum, record);
     }
 
-    fn snapshot(ptr: *anyopaque, writer: *std.Io.Writer) StateMachine.SnapshotError!void {
+    fn hold(ptr: *anyopaque) StateMachine.ApplyError!host_module.Application.Held {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        const copy = gpa.create(Journal) catch return error.StateMachineFailed;
+        copy.* = .{ .sum = journal.sum };
+        copy.numbers = journal.numbers.clone(gpa) catch {
+            gpa.destroy(copy);
+            return error.StateMachineFailed;
+        };
+        return .{ .ptr = copy, .vtable = &.{ .write = write, .release = release } };
+    }
+
+    fn write(ptr: *anyopaque, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         try writer.writeInt(u64, journal.sum, .little);
         try writer.writeInt(u64, journal.numbers.items.len, .little);
         for (journal.numbers.items) |number| try writer.writeInt(u64, number, .little);
     }
 
-    fn restore(ptr: *anyopaque, reader: *std.Io.Reader) StateMachine.RestoreError!void {
+    fn release(ptr: *anyopaque) void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.deinit();
+        gpa.destroy(journal);
+    }
+
+    fn restore(ptr: *anyopaque, from: ?*std.Io.Reader) StateMachine.RestoreError!void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.numbers.clearRetainingCapacity();
+        journal.sum = 0;
+        const reader = from orelse return;
         journal.sum = try reader.takeInt(u64, .little);
         const count = try reader.takeInt(u64, .little);
-        journal.numbers.clearRetainingCapacity();
         for (0..@intCast(count)) |_| {
             const number = try reader.takeInt(u64, .little);
             journal.numbers.append(gpa, number) catch return error.StateMachineFailed;
@@ -89,7 +129,7 @@ fn options_of(id: u64) host_module.Options {
             .voters_max = 3,
             .learners_max = 1,
             .inflight_max = 4,
-            .log_entries_max = 64,
+            .log_entries_max = 128,
             .log_bytes_max = 4096,
             .snapshot_entries_min = 12,
             .snapshot_trailing = 4,
@@ -97,24 +137,30 @@ fn options_of(id: u64) host_module.Options {
             .message_limits = .{
                 .entries_max = 4,
                 .entry_bytes_max = 64,
-                .snapshot_bytes_max = 64 * 1024,
+                .snapshot_bytes_max = host_module.snapshot_bytes,
             },
         },
         .tick_ms = 10,
         .record_bytes_max = 150,
-        .gather_bytes_max = 400,
+        .gather_bytes_max = 200,
+        .files_sync = false,
     };
 }
 
 const store_options: store_module.Options = .{
-    .entries_max = 64,
+    .entries_max = 128,
     .data_bytes_max = 4096,
-    .snapshot_bytes_max = 64 * 1024,
+    .snapshot_bytes_max = host_module.snapshot_bytes,
 };
 
 /// A cluster in one task. Messages wait in a queue until the test delivers or loses them.
 const Table = struct {
     prng: std.Random.DefaultPrng,
+    /// Whether the journals do what they append before they append it.
+    ahead: bool,
+    /// Whether it takes so long to write a snapshot that the log runs full meanwhile.
+    slow: bool,
+    tmp: testing.TmpDir,
     now_ms_: u64 = 1,
     seats: [nodes_count]Seat = undefined,
     queue: std.ArrayList([]u8) = .empty,
@@ -124,6 +170,9 @@ const Table = struct {
     appended: std.ArrayList(Appended) = .empty,
     reads: std.ArrayList(*Read) = .empty,
     reads_done: u64 = 0,
+    files_sent: u64 = 0,
+    /// The numbers in every snapshot that some node has relied on.
+    snapshots: std.ArrayList([]u64) = .empty,
 
     /// A read that waits. The journal of its node has to be `len_min` long when it is over: some
     /// node had applied that many records when it began.
@@ -133,15 +182,65 @@ const Table = struct {
         table: *Table,
         id: u64,
         store: store_module.MemoryStore,
+        dir: std.Io.Dir,
         journal: Journal,
         host: Host,
         /// Grows when the node starts again: it knows nothing of its positions then.
         life: u32,
+        snapshot_index: types.Index = .zero,
+
+        fn turn(seat: *Seat) !void {
+            try seat.host.turn();
+            const index = seat.host.status.node.snapshot_index;
+            if (index == seat.snapshot_index) return;
+            seat.snapshot_index = index;
+            try seat.table.snapshots.append(gpa, try seat.snapshot_numbers());
+        }
+
+        /// What is in the file of the snapshot that this node has now.
+        fn snapshot_numbers(seat: *Seat) ![]u64 {
+            const found = (try seat.store.load_snapshot()).?;
+            const file = files_module.name_decode(found.snapshot.data).?;
+            const reading = try gpa.create(files_module.Reading);
+            defer gpa.destroy(reading);
+            try seat.host.files.open(&file, reading);
+            defer reading.close();
+            const reader = reading.interface();
+            try reader.discardAll(40);
+            try reader.discardAll64(try reader.takeInt(u64, .little));
+            var journal: Journal = .{};
+            errdefer journal.deinit();
+            try Journal.restore(&journal, reader);
+            try testing.expect(reading.verify());
+            return journal.numbers.toOwnedSlice(gpa);
+        }
 
         pub fn send(seat: *Seat, message: *const Message) void {
             const frame = gpa.alloc(u8, wire.frame_size(message)) catch return;
             _ = wire.encode(message, frame);
             seat.table.queue.append(gpa, frame) catch gpa.free(frame);
+        }
+
+        pub fn file_send(
+            seat: *Seat,
+            to: NodeId,
+            file: *const interfaces.SnapshotFile,
+            reader: *std.Io.Reader,
+        ) interfaces.FileTransport.SendError!void {
+            const table = seat.table;
+            const cut_off = table.cut_off;
+            if (seat.id == cut_off or @backingInt(to) == cut_off) return error.FileNotDelivered;
+            const receiver = table.seats[@intCast(@backingInt(to) - 1)].host.receiver();
+            if (!receiver.vtable.file_wanted.?(receiver.ptr, file)) return;
+            const random = table.prng.random();
+            // Now and then not all of it arrives, or not as it was.
+            var sent = file.*;
+            if (random.uintLessThan(u32, 4) == 0) sent.size -= 1;
+            if (random.uintLessThan(u32, 8) == 0) sent.hash += 1;
+            receiver.vtable.file_receive.?(receiver.ptr, io, &sent, reader) catch |err| {
+                return if (err == error.Canceled) error.Canceled else error.FileNotDelivered;
+            };
+            table.files_sent += 1;
         }
     };
 
@@ -161,13 +260,19 @@ const Table = struct {
         return table.prng.random().int(u64);
     }
 
-    fn init(table: *Table, seed: u64) !void {
-        table.* = .{ .prng = .init(seed) };
+    fn init(table: *Table, seed: u64, ahead: bool) !void {
+        table.* = .{
+            .prng = .init(seed),
+            .ahead = ahead,
+            .slow = seed % 5 == 1,
+            .tmp = testing.tmpDir(.{}),
+        };
         for (&table.seats, 1..) |*seat, id| {
             seat.* = .{
                 .table = table,
                 .id = id,
                 .store = undefined,
+                .dir = try dir_of(&table.tmp, id),
                 .journal = .{},
                 .host = undefined,
                 .life = 0,
@@ -181,10 +286,13 @@ const Table = struct {
         var options = options_of(seat.id);
         options.clock = .init(table);
         options.rng = .init(table);
+        options.ahead = table.ahead;
         seat.life += 1;
         try seat.host.init(io, gpa, &options, &configuration, .{
             .store = .init(&seat.store),
             .transport = .init(seat),
+            .file_transport = .init(seat),
+            .dir = seat.dir,
             .application = seat.journal.application(),
         });
     }
@@ -195,12 +303,16 @@ const Table = struct {
             seat.host.deinit(gpa);
             seat.store.deinit(gpa);
             seat.journal.deinit();
+            seat.dir.close(io);
         }
+        table.tmp.cleanup();
         for (table.reads.items) |old| gpa.destroy(old);
         table.reads.deinit(gpa);
         for (table.queue.items) |frame| gpa.free(frame);
         table.queue.deinit(gpa);
         table.appended.deinit(gpa);
+        for (table.snapshots.items) |numbers| gpa.free(numbers);
+        table.snapshots.deinit(gpa);
     }
 
     /// Kills a node and starts it again from its store.
@@ -221,11 +333,11 @@ const Table = struct {
         const len = random.intRangeAtMost(usize, 8, if (random.boolean()) 20 else record.len);
         const host = &table.seats[at].host;
         // It would wait, and there is no other task that could make room.
-        if (host.gathered_len + 4 + len > host.gathered.len) return;
-        const position = host.append(record[0..len]) catch |err| switch (err) {
-            error.NotLeader => return,
-            else => return err,
-        };
+        if (host.admission() != .admitted) return;
+        const position = if (table.ahead) position: {
+            try Journal.apply(&table.seats[at].journal, record[0..len]);
+            break :position try host.append_now(record[0..len]);
+        } else try host.append(record[0..len]);
         try table.appended.append(gpa, .{
             .number = table.number_next,
             .seat = at,
@@ -242,6 +354,8 @@ const Table = struct {
         errdefer gpa.destroy(new);
         new.* = .{ .waiter = .{ .number = host.read_next }, .seat = at, .len_min = 0 };
         for (&table.seats) |*seat| {
+            // What a node has done as a leader may be known to nobody else, and does not count.
+            if (seat.host.machine.have.end == std.math.maxInt(u64)) continue;
             new.len_min = @max(new.len_min, seat.journal.numbers.items.len);
         }
         try table.reads.append(gpa, new);
@@ -280,10 +394,10 @@ const Table = struct {
         const from = @backingInt(message.header().from);
         const to = @backingInt(message.header().to);
         if (from == table.cut_off or to == table.cut_off) return;
-        const host = &table.seats[@intCast(to - 1)].host;
+        const seat = &table.seats[@intCast(to - 1)];
         var waiter: waiting.Waiter = .{ .number = 0, .message = &message };
-        host.messages.append(&waiter);
-        try host.turn();
+        seat.host.messages.append(&waiter);
+        try seat.turn();
         try table.reads_check();
     }
 
@@ -310,7 +424,7 @@ const Table = struct {
         switch (random.uintLessThan(u32, 100)) {
             0...9 => {
                 table.now_ms_ += 5;
-                for (&table.seats) |*seat| try seat.host.turn();
+                for (&table.seats) |*seat| try seat.turn();
                 try table.reads_check();
             },
             10...29 => try table.append(random.uintLessThan(usize, nodes_count)),
@@ -318,6 +432,11 @@ const Table = struct {
                 table.cut_off = random.uintAtMost(u64, nodes_count);
             },
             32...35 => try table.read(random.uintLessThan(usize, nodes_count)),
+            36...37 => if (!table.slow or random.uintLessThan(u32, 40) == 0) {
+                const seat = &table.seats[random.uintLessThan(usize, nodes_count)];
+                _ = try seat.host.snapshot_write();
+                _ = try seat.host.file_carry();
+            },
             31 => if (trouble and random.uintLessThan(u32, 16) == 0) {
                 try table.restart(&table.seats[random.uintLessThan(usize, nodes_count)]);
             },
@@ -335,7 +454,11 @@ const Table = struct {
                 continue;
             }
             table.now_ms_ += 5;
-            for (&table.seats) |*seat| try seat.host.turn();
+            for (&table.seats) |*seat| {
+                _ = try seat.host.snapshot_write();
+                _ = try seat.host.file_carry();
+                try seat.turn();
+            }
             const first = table.seats[0].host.status.node;
             for (&table.seats) |*seat| {
                 const node = seat.host.status.node;
@@ -362,6 +485,9 @@ const Table = struct {
             try testing.expect(!found.found_existing);
             found.value_ptr.* = index;
         }
+        for (table.snapshots.items) |numbers| {
+            try testing.expect(std.mem.startsWith(u64, journal.numbers.items, numbers));
+        }
         try table.outcomes_note();
         var last: ?Appended = null;
         for (table.appended.items) |appended| {
@@ -385,15 +511,17 @@ test "host: every record is applied everywhere or nowhere, and its host knows wh
     var done: u64 = 0;
     var lost: u64 = 0;
     var reads: u64 = 0;
-    for (0..60) |seed| {
+    var files: u64 = 0;
+    for (0..80) |seed| {
         errdefer std.log.err("seed {d}", .{seed});
         var table: Table = undefined;
-        try table.init(seed);
+        try table.init(seed, seed % 2 == 1);
         defer table.deinit();
         for (0..6_000) |_| try table.step(true);
         try table.settle();
         try table.check();
         reads += table.reads_done;
+        files += table.files_sent;
         for (table.appended.items) |appended| switch (appended.outcome.?) {
             .done => done += 1,
             .failed => lost += 1,
@@ -403,11 +531,12 @@ test "host: every record is applied everywhere or nowhere, and its host knows wh
     try testing.expect(done > 1_000);
     try testing.expect(lost > 10);
     try testing.expect(reads > 1_000);
+    try testing.expect(files > 10);
 }
 
 test "host: a leader that hears nobody answers no read and no append" {
     var table: Table = undefined;
-    try table.init(1);
+    try table.init(1, false);
     defer table.deinit();
     try table.settle();
     const leader = for (&table.seats, 0..) |*seat, at| {
@@ -429,7 +558,7 @@ test "host: a leader that hears nobody answers no read and no append" {
         try testing.expectEqual(@as(usize, 1), table.reads.items.len);
         try testing.expect(!try host.settled(position));
         table.now_ms_ += 5;
-        for (&table.seats) |*seat| try seat.host.turn();
+        for (&table.seats) |*seat| try seat.turn();
         try table.reads_check();
         while (table.queue.items.len > 0) try table.deliver();
     }
@@ -442,24 +571,190 @@ test "host: a leader that hears nobody answers no read and no append" {
     try testing.expectError(error.RecordLost, host.settled(position));
 }
 
+test "host: a log that has run full makes room, though the application is ahead of it" {
+    var table: Table = undefined;
+    try table.init(3, true);
+    defer table.deinit();
+    try table.settle();
+    const leader = for (&table.seats, 0..) |*seat, at| {
+        if (seat.host.leads()) break at;
+    } else unreachable;
+    const host = &table.seats[leader].host;
+    // A snapshot that is of no use any more, but is still being written, so there is no other.
+    host.job.state = .writing;
+    for (0..400) |_| {
+        try table.append(leader);
+        while (table.queue.items.len > 0) try table.deliver();
+        try table.seats[leader].turn();
+    }
+    try testing.expect(host.driver.node.log_is_tight());
+    try testing.expectEqual(.wait_for_room, host.admission());
+    for (&table.seats) |*seat| {
+        if (&seat.host != host) try testing.expectEqual(.not_leader, seat.host.admission());
+    }
+    const snapshot_index = host.status.node.snapshot_index;
+
+    host.job.state = .written;
+    host.job.index = 0;
+    try table.settle();
+    try testing.expect(host.status.node.snapshot_index.order(snapshot_index) == .gt);
+    try testing.expectEqual(.admitted, host.admission());
+    try table.check();
+}
+
+test "host: an application that could not append what it did starts again from the log" {
+    var table: Table = undefined;
+    try table.init(4, true);
+    defer table.deinit();
+    try table.settle();
+    const leader = for (&table.seats, 0..) |*seat, at| {
+        if (seat.host.leads()) break at;
+    } else unreachable;
+    const seat = &table.seats[leader];
+    for (0..30) |_| try table.append(leader);
+    try table.settle();
+    const len = seat.journal.numbers.items.len;
+
+    // It leads no more, and one of its tasks learns that too late.
+    table.cut_off = leader + 1;
+    while (seat.host.leads()) {
+        table.now_ms_ += 5;
+        for (&table.seats) |*other| try other.turn();
+        while (table.queue.items.len > 0) try table.deliver();
+    }
+    try Journal.apply(&seat.journal, "87654321");
+    try testing.expectError(error.NotLeader, seat.host.append_now("87654321"));
+    try testing.expectEqual(len + 1, seat.journal.numbers.items.len);
+    try table.settle();
+    try testing.expectEqual(len, seat.journal.numbers.items.len);
+    try table.check();
+
+    // While it leads nothing can undo it.
+    const now = for (&table.seats) |*other| {
+        if (other.host.leads()) break other;
+    } else unreachable;
+    const long: [151]u8 = @splat(1);
+    try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
+    table.now_ms_ += 20;
+    try testing.expectError(error.StateMachineFailed, now.host.turn());
+}
+
+/// An application and a transport for which a snapshot takes for ever, and that do not say so when
+/// they are cancelled.
+const Slow = struct {
+    began: std.atomic.Value(u32) = .init(0),
+
+    fn application(slow: *Slow) host_module.Application {
+        return .{ .ptr = slow, .vtable = &.{ .apply = apply, .hold = hold, .restore = restore } };
+    }
+
+    fn apply(_: *anyopaque, _: []const u8) StateMachine.ApplyError!void {}
+
+    fn hold(ptr: *anyopaque) StateMachine.ApplyError!host_module.Application.Held {
+        return .{ .ptr = ptr, .vtable = &.{ .write = write, .release = release } };
+    }
+
+    fn write(ptr: *anyopaque, _: *std.Io.Writer) std.Io.Writer.Error!void {
+        const slow: *Slow = @ptrCast(@alignCast(ptr));
+        slow.take_long() catch return error.WriteFailed;
+    }
+
+    fn release(_: *anyopaque) void {}
+
+    fn restore(_: *anyopaque, _: ?*std.Io.Reader) StateMachine.RestoreError!void {}
+
+    pub fn send(_: *Slow, _: *const Message) void {}
+
+    pub fn file_send(
+        slow: *Slow,
+        _: NodeId,
+        _: *const interfaces.SnapshotFile,
+        _: *std.Io.Reader,
+    ) interfaces.FileTransport.SendError!void {
+        slow.take_long() catch return error.FileNotDelivered;
+    }
+
+    fn take_long(slow: *Slow) std.Io.Cancelable!void {
+        _ = slow.began.fetchAdd(1, .monotonic);
+        try socket.timeout_of(1_000_000).sleep(io);
+    }
+};
+
+test "host: stops while a snapshot is written and one is sent" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try dir_of(&tmp, 1);
+    defer dir.close(io);
+    var store: store_module.MemoryStore = undefined;
+    try store.init(gpa, store_options);
+    defer store.deinit(gpa);
+    var slow: Slow = .{};
+    var host: Host = undefined;
+    try host.init(io, gpa, &options_of(1), &.{
+        .voters = voters[0..1],
+        .voters_outgoing = &.{},
+        .learners = &.{},
+    }, .{
+        .store = .init(&store),
+        .transport = .init(&slow),
+        .file_transport = .init(&slow),
+        .dir = dir,
+        .application = slow.application(),
+    });
+    defer host.deinit(gpa);
+    // The file of a snapshot that some node needs.
+    try host.files.create(.received, host.receiving);
+    const file = try host.receiving.commit(1);
+
+    var running = try io.concurrent(Host.run, .{&host});
+    const start_ms = socket.now_ms(io);
+    while (!host.status_now().ready) {
+        try testing.expect(socket.now_ms(io) - start_ms < 20_000);
+        try socket.timeout_of(1).sleep(io);
+    }
+    for (0..options_of(1).raft.snapshot_entries_min) |_| {
+        try host.wait(try host.append("12345678"), .none);
+    }
+    {
+        host.mutex.lockUncancelable(io);
+        defer host.mutex.unlock(io);
+        host.errand = .{ .state = .wanted, .to = node_of(2), .file = file, .until_ms = 0 };
+        host.errand_ready.signal(io);
+    }
+    while (slow.began.load(.monotonic) < 2) {
+        if (socket.now_ms(io) - start_ms > 40_000) @panic("nothing began");
+        try socket.timeout_of(1).sleep(io);
+    }
+    host.stop();
+    const stop_ms = socket.now_ms(io);
+    while (host.status_now().ready) {
+        if (socket.now_ms(io) - stop_ms > 20_000) @panic("the host does not stop");
+        try socket.timeout_of(1).sleep(io);
+    }
+    try running.await(io);
+}
+
 /// A node that runs in tasks of its own and speaks TCP.
 const Member = struct {
     id: u64,
     store: store_module.MemoryStore,
+    dir: std.Io.Dir,
     journal: Journal,
     host: Host,
     server: std.Io.net.Server,
     transport: tcp.Transport,
     running: ?std.Io.Future(@typeInfo(@TypeOf(Host.run)).@"fn".return_type.?),
 
-    fn init(member: *Member, id: u64) !void {
+    fn init(member: *Member, tmp: *testing.TmpDir, id: u64, ahead: bool) !void {
         member.id = id;
         member.running = null;
         member.journal = .{};
         try member.store.init(gpa, store_options);
+        member.dir = try dir_of(tmp, id);
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         member.server = try address.listen(io, .{});
-        const options = options_of(id);
+        var options = options_of(id);
+        options.ahead = ahead;
         try member.transport.init(io, gpa, &.{
             .cluster = 7,
             .self = node_of(id),
@@ -473,6 +768,8 @@ const Member = struct {
         try member.host.init(io, gpa, &options, &configuration, .{
             .store = .init(&member.store),
             .transport = .init(&member.transport),
+            .file_transport = .init(&member.transport),
+            .dir = member.dir,
             .application = member.journal.application(),
         });
     }
@@ -505,6 +802,7 @@ const Member = struct {
         member.server.deinit(io);
         member.store.deinit(gpa);
         member.journal.deinit();
+        member.dir.close(io);
     }
 };
 
@@ -514,12 +812,6 @@ const Writer = struct {
     const run_ms = 1_500;
     const count_max = 8;
 
-    comptime {
-        // Each writer begins to append at most once in a pause.
-        const records_max = count_max * records_at_once * (run_ms / pause_ms + 1);
-        assert(16 + 8 * records_max < store_options.snapshot_bytes_max);
-    }
-
     members: *[nodes_count]Member,
     number_next: *std.atomic.Value(u64),
     until_ms: u64,
@@ -527,21 +819,21 @@ const Writer = struct {
     done: std.ArrayList(u64) = .empty,
     lost: std.ArrayList(u64) = .empty,
 
-    /// Appends a few records at a time, then waits for each of them. The pause between makes sure
-    /// that the records of all writers fit into a snapshot, however fast the machine is.
+    /// Appends a few records at a time, then waits for each of them, and reads now and then.
     fn run(writer: *Writer, seed: u64) !void {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
         var at: usize = 0;
         while (socket.now_ms(io) < writer.until_ms) {
-            const host = &writer.members[at].host;
+            const member = &writer.members[at];
+            const host = &member.host;
             var numbers: [records_at_once]u64 = undefined;
             var positions: [records_at_once]Position = undefined;
             const wanted = random.intRangeAtMost(usize, 1, records_at_once);
             var count: usize = 0;
             while (count < wanted) : (count += 1) {
                 numbers[count] = writer.number_next.fetchAdd(1, .monotonic);
-                positions[count] = writer.append(host, random, numbers[count]) catch |err| {
+                positions[count] = writer.append(member, random, numbers[count]) catch |err| {
                     if (err != error.NotLeader) return err;
                     at = (at + 1) % nodes_count;
                     break;
@@ -550,18 +842,53 @@ const Writer = struct {
             for (numbers[0..count], positions[0..count]) |number, position| {
                 try writer.wait(host, number, position);
             }
-            if (random.boolean()) host.read_barrier() catch |err| {
-                if (err != error.NotLeader) return err;
-            };
+            if (random.boolean()) try writer.read(member);
             try socket.timeout_of(pause_ms).sleep(io);
         }
     }
 
-    fn append(_: *Writer, host: *Host, random: std.Random, number: u64) !Position {
-        var record: [150]u8 = undefined;
-        random.bytes(&record);
-        std.mem.writeInt(u64, record[0..8], number, .little);
-        return host.append(record[0..random.intRangeAtMost(usize, 8, record.len)]);
+    fn append(writer: *Writer, member: *Member, random: std.Random, number: u64) !Position {
+        var bytes: [150]u8 = undefined;
+        random.bytes(&bytes);
+        std.mem.writeInt(u64, bytes[0..8], number, .little);
+        const record = bytes[0..random.intRangeAtMost(usize, 8, bytes.len)];
+        const host = &member.host;
+        if (!host.options.ahead) return host.append(record);
+        while (true) {
+            try host.room_wait();
+            Journal.enter(&member.journal);
+            defer Journal.leave(&member.journal);
+            switch (host.admission()) {
+                .admitted => {},
+                .wait_for_room => continue,
+                .not_leader => return error.NotLeader,
+            }
+            try Journal.apply(&member.journal, record);
+            return host.append_now(record) catch |err| {
+                try writer.lost.append(gpa, number);
+                return err;
+            };
+        }
+    }
+
+    /// Reads the last number of the leader. What is told to somebody stays.
+    fn read(writer: *Writer, member: *Member) !void {
+        const host = &member.host;
+        var number: ?u64 = null;
+        if (host.options.ahead) {
+            const position = position: {
+                Journal.enter(&member.journal);
+                defer Journal.leave(&member.journal);
+                number = member.journal.numbers.getLastOrNull();
+                break :position host.position_now() catch return;
+            };
+            host.wait(position, socket.timeout_of(20_000)) catch |err| switch (err) {
+                error.RecordLost, error.RecordUnknown => return,
+                else => return err,
+            };
+        }
+        host.read_barrier() catch |err| return if (err == error.NotLeader) {} else err;
+        if (number) |some| try writer.done.append(gpa, some);
     }
 
     fn wait(writer: *Writer, host: *Host, number: u64, position: Position) !void {
@@ -576,8 +903,18 @@ const Writer = struct {
 };
 
 test "host: many tasks write while nodes lose the others" {
+    try writers_run(false);
+}
+
+test "host: many tasks do things and append them, while nodes lose the others" {
+    try writers_run(true);
+}
+
+fn writers_run(ahead: bool) !void {
     var members: [nodes_count]Member = undefined;
-    for (&members, 1..) |*member, id| try member.init(id);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (&members, 1..) |*member, id| try member.init(&tmp, id, ahead);
     defer for (&members) |*member| member.deinit();
     for (&members) |*member| try member.start(&members);
 
@@ -612,7 +949,7 @@ test "host: many tasks write while nodes lose the others" {
     try members_even(&members);
     for (&members) |*member| {
         try member.stop();
-        try testing.expectError(error.HostStopped, member.host.append("12345678"));
+        try testing.expectError(error.HostStopped, member.host.append_now("12345678"));
     }
     try writers_check(&writers, &members);
 }
