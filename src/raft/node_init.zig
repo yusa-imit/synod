@@ -239,19 +239,22 @@ pub fn restore_entries(node: *Node, restore: *const Restore) error{RestoreLogFul
 }
 
 /// Free slots that proposals leave in a log of `config.log_entries_max`: a new leader has to append
-/// an entry of its term before it can commit anything, also what fills the log.
+/// an entry of its term before it can commit anything, also what fills the log. An eighth, and in a
+/// very short log one at least.
 pub fn slots_reserved(config: *const Config) u32 {
-    const result = config.log_entries_max / 4;
+    const result = @min(config.log_entries_max / 4, @max(1, config.log_entries_max / 8));
     assert(result < config.log_entries_max);
     return result;
 }
 
-/// Whether the log runs out of room: proposals are refused, or an entry of the largest size would
-/// not fit. Then a snapshot is due as soon as there is anything to drop (`snapshot.emit_due`).
+/// Whether the log runs out of room: a quarter of it or less is free, or an entry of the largest
+/// size would not fit. Then a snapshot is due as soon as there is anything to drop
+/// (`snapshot.emit_due`). Proposals are refused only later.
 pub fn log_is_tight(node: *const Node) bool {
     const config = &node.config;
     assert(node.bytes_used <= node.bytes.len);
-    if (node.log.entries.len - node.log.count <= slots_reserved(config)) return true;
+    assert(slots_reserved(config) <= config.log_entries_max / 4);
+    if (node.log.entries.len - node.log.count <= config.log_entries_max / 4) return true;
     const bytes_free = node.bytes.len - node.bytes_used;
     return bytes_free < config.message_limits.entry_bytes_max or bytes_free < node.bytes.len / 4;
 }

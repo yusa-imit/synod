@@ -16,8 +16,8 @@ All notable changes to this project are documented in this file. Format follows
   the change is committed.
 - A cluster whose log had run full stopped for good: a new leader found no slot for the first
   entry of its term, without which it commits nothing, and a snapshot was due only after
-  `snapshot_entries_min` entries, however few of them the bytes allowed. Proposals now leave a
-  quarter of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
+  `snapshot_entries_min` entries, however few of them the bytes allowed. Proposals now leave an
+  eighth of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
   again on every tick, a log that runs out of slots or bytes makes a snapshot due at once, and a
   follower that has no room for a batch still takes its commit index.
 - A follower with room for some of a batch, but not for all of it, took nothing, and as its log was
@@ -48,6 +48,13 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `Options.ahead` of the host is for an application that does something first and appends what it has
+  changed then, as a database has to: `admission`, `append_now`, `position_now`. If a later leader
+  does not have it, the host starts the application again from the last snapshot and the log
+  (`docs/adr/0013-ahead-and-files.md`).
+- Snapshots of an application are files, as long as they need to be. One is written while the node
+  goes on, and sent to a node that is behind over a connection of its own
+  (`interfaces.FileTransport`, `tcp.Transport.file_send`).
 - A state machine may take its time with a snapshot: it answers `SnapshotLater`, writes the state
   while the node goes on, and hands it over with `Driver.snapshot_finish`, or says with
   `snapshot_abandon` that nothing came of it. The simulator does so for three of seven seeds.

@@ -129,8 +129,8 @@ are refused until it is done.
 **A log that runs full (added in item 10).** A log is tight when a quarter or less of its slots or
 bytes is free, or the largest entry would not fit. Then a snapshot is due however few entries it
 covers, and `snapshot_trailing` entries are kept only if that leaves it no longer tight; a later
-tick drops them if it is tight again. Proposals leave a quarter of the slots free
-(`ProposeLogFull`): a new leader commits nothing before the first entry of its term, not even what
+tick drops them if it is tight again. Proposals go on for a while when the log is tight, and leave
+an eighth of the slots free (`ProposeLogFull`): a new leader commits nothing before the first entry of its term, not even what
 fills its log. If that entry finds no slot all the same, every tick tries again. A follower
 takes what fits of a batch: one that has room for an entry but not for the batch need not be tight,
 so nothing would make more. If nothing fits it still takes the commit index, which is what lets it

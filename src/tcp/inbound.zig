@@ -14,6 +14,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
+const file_module = @import("file.zig");
 const hello_module = @import("hello.zig");
 const link_module = @import("link.zig");
 const socket = @import("socket.zig");
@@ -24,6 +25,7 @@ const Entry = types.Entry;
 const Guard = socket.Guard;
 const Message = types.Message;
 const NodeId = types.NodeId;
+const SnapshotFile = @import("../interfaces.zig").SnapshotFile;
 
 /// Takes the messages that arrive.
 pub const Receiver = struct {
@@ -32,7 +34,18 @@ pub const Receiver = struct {
 
     pub const VTable = struct {
         receive: *const fn (*anyopaque, Io, *const Message) Io.Cancelable!void,
+        /// Whether the file is not here yet. Null for a program that takes no files.
+        file_wanted: ?*const fn (*anyopaque, *const SnapshotFile) bool = null,
+        /// Reads all of the file and returns when it is on the disk. The reader ends with it.
+        file_receive: ?*const fn (
+            *anyopaque,
+            Io,
+            *const SnapshotFile,
+            *Io.Reader,
+        ) FileError!void = null,
     };
+
+    pub const FileError = error{FileRefused} || Io.Cancelable;
 
     /// `message` and all that it points to are borrowed for this call. Each connection has a task
     /// that calls this, so it is called for several nodes at the same time, and in order for each.
@@ -53,8 +66,9 @@ pub const Inbound = struct {
     guard: Guard,
     /// Whether a task has it. Of the table that all of them are in, like `from`.
     used: bool,
-    /// The node that made the connection, once it has said so.
+    /// The node that made the connection, once it has said so, and what for.
     from: NodeId,
+    kind: hello_module.Kind,
     buffer: []u8,
     entries: []Entry,
 
@@ -72,6 +86,7 @@ pub const Inbound = struct {
             .guard = .{},
             .used = false,
             .from = .none,
+            .kind = .messages,
             .buffer = buffer,
             .entries = entries,
         };
@@ -90,18 +105,18 @@ pub const Inbound = struct {
         io: Io,
         stream: net.Stream,
         settings: *const Settings,
-    ) socket.Error!?NodeId {
+    ) socket.Error!?hello_module.Hello {
         const bytes = inbound.buffer[0..hello_module.size];
         try socket.read_all(io, stream, bytes);
         const answer = hello_module.answer(bytes, settings.cluster, settings.self);
-        if (answer == .accepted) return hello_module.decode(bytes).?.from;
+        if (answer == .accepted) return hello_module.decode(bytes).?;
         const byte = [1]u8{@backingInt(answer)};
         try socket.write_all(io, stream, &byte, &inbound.guard, settings.silence_ms);
         return null;
     }
 
-    /// Reads and delivers until the connection ends.
-    pub fn read_loop(
+    /// Reads and delivers what the hello has announced.
+    pub fn serve(
         inbound: *Inbound,
         io: Io,
         stream: net.Stream,
@@ -110,6 +125,27 @@ pub const Inbound = struct {
     ) socket.Error!void {
         const accepted = [1]u8{@backingInt(hello_module.Answer.accepted)};
         try socket.write_all(io, stream, &accepted, &inbound.guard, settings.silence_ms);
+        return switch (inbound.kind) {
+            .messages => inbound.read_loop(io, stream, settings, receiver),
+            .file => file_module.receive(
+                io,
+                stream,
+                &inbound.guard,
+                settings.silence_ms,
+                receiver,
+                inbound.buffer,
+            ),
+        };
+    }
+
+    /// Until the connection ends.
+    fn read_loop(
+        inbound: *Inbound,
+        io: Io,
+        stream: net.Stream,
+        settings: *const Settings,
+        receiver: Receiver,
+    ) socket.Error!void {
         var start: usize = 0;
         var end: usize = 0;
         while (true) {

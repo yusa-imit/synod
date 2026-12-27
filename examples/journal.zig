@@ -6,13 +6,19 @@
 //! and the same for nodes 2 and 3, each with its own directory and client port. Then, for instance
 //! with `nc 127.0.0.1 7201`:
 //!
-//!     add buy milk    ok, or error and why; only the leader takes it
+//!     add buy milk    ok and the number of the line, or error and why; only the leader takes it
 //!     list            all lines, then a line with a dot; only the leader knows that it has all
 //!     peek            the same, of any node, as far as that one has come
 //!     status          leader or not, and how many lines there are
 //!
 //! It is what a program has to do to be replicated: open a log, make a host and a transport, append
 //! records on the leader, and apply them on all nodes.
+//!
+//! With `--ahead yes` the leader adds a line to its journal first, and appends what it did then. A
+//! database works that way, for what a command changes is known only when it has been done. Only so
+//! `add` knows the number of the line.
+//!
+//! `--snapshot-every 64` takes a snapshot whenever 64 entries of the log can go.
 
 const std = @import("std");
 const synod = @import("synod");
@@ -29,8 +35,10 @@ const nodes_max = 5;
 const limits: synod.types.Message.Limits = .{
     .entries_max = 64,
     .entry_bytes_max = 64 * 1024,
-    .snapshot_bytes_max = 8 * 1024 * 1024,
+    .snapshot_bytes_max = synod.host.snapshot_bytes,
 };
+/// Longest text that a snapshot may say it has.
+const journal_bytes_max = 1024 * 1024 * 1024;
 const log_limits: synod.store.Options = .{
     .entries_max = 8 * 1024,
     .data_bytes_max = 16 * 1024 * 1024,
@@ -41,56 +49,88 @@ const log_limits: synod.store.Options = .{
 const Journal = struct {
     io: Io,
     gpa: Allocator,
-    /// `apply` runs in the task of the host, and the clients read in theirs.
+    /// The host takes it while it applies records, and the clients while they read or are ahead.
     mutex: Io.Mutex = .init,
     text: std.ArrayList(u8) = .empty,
     count: u64 = 0,
+    /// How often it has started again from a snapshot since the node runs.
+    restored: u64 = 0,
 
     fn application(journal: *Journal) synod.host.Application {
         return .{ .ptr = journal, .vtable = &.{
+            .enter = enter,
+            .leave = leave,
             .apply = apply,
-            .snapshot = snapshot,
+            .hold = hold,
             .restore = restore,
         } };
     }
 
-    fn apply(ptr: *anyopaque, record: []const u8) StateMachine.ApplyError!void {
+    fn enter(ptr: *anyopaque) void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         journal.mutex.lockUncancelable(journal.io);
-        defer journal.mutex.unlock(journal.io);
+    }
+
+    fn leave(ptr: *anyopaque) void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.mutex.unlock(journal.io);
+    }
+
+    fn apply(ptr: *anyopaque, record: []const u8) StateMachine.ApplyError!void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.add(record) catch return error.StateMachineFailed;
+    }
+
+    /// Precondition: `mutex` held.
+    fn add(journal: *Journal, line: []const u8) Allocator.Error!void {
         const text = &journal.text;
-        text.ensureUnusedCapacity(journal.gpa, record.len + 1) catch
-            return error.StateMachineFailed;
-        text.appendSliceAssumeCapacity(record);
+        try text.ensureUnusedCapacity(journal.gpa, line.len + 1);
+        text.appendSliceAssumeCapacity(line);
         text.appendAssumeCapacity('\n');
         journal.count += 1;
     }
 
-    fn snapshot(ptr: *anyopaque, writer: *Io.Writer) StateMachine.SnapshotError!void {
+    /// A copy, which is written into a snapshot while more lines are added here.
+    const Copy = struct {
+        gpa: Allocator,
+        count: u64,
+        text: []u8,
+
+        fn write(ptr: *anyopaque, writer: *Io.Writer) Io.Writer.Error!void {
+            const copied: *const Copy = @ptrCast(@alignCast(ptr));
+            try writer.writeInt(u64, copied.count, .little);
+            try writer.writeInt(u64, copied.text.len, .little);
+            try writer.writeAll(copied.text);
+        }
+
+        fn release(ptr: *anyopaque) void {
+            const copied: *Copy = @ptrCast(@alignCast(ptr));
+            copied.gpa.free(copied.text);
+            copied.gpa.destroy(copied);
+        }
+    };
+
+    fn hold(ptr: *anyopaque) StateMachine.ApplyError!synod.host.Application.Held {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
-        journal.mutex.lockUncancelable(journal.io);
-        defer journal.mutex.unlock(journal.io);
-        try writer.writeInt(u64, journal.count, .little);
-        try writer.writeInt(u64, journal.text.items.len, .little);
-        try writer.writeAll(journal.text.items);
+        const gpa = journal.gpa;
+        const copied = gpa.create(Copy) catch return error.StateMachineFailed;
+        errdefer gpa.destroy(copied);
+        const text = gpa.dupe(u8, journal.text.items) catch return error.StateMachineFailed;
+        copied.* = .{ .gpa = gpa, .count = journal.count, .text = text };
+        return .{ .ptr = copied, .vtable = &.{ .write = Copy.write, .release = Copy.release } };
     }
 
-    fn restore(ptr: *anyopaque, reader: *Io.Reader) StateMachine.RestoreError!void {
+    fn restore(ptr: *anyopaque, from: ?*Io.Reader) StateMachine.RestoreError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
-        journal.mutex.lockUncancelable(journal.io);
-        defer journal.mutex.unlock(journal.io);
+        journal.count = 0;
+        journal.text.clearRetainingCapacity();
+        const reader = from orelse return;
         journal.count = try reader.takeInt(u64, .little);
         const len = try reader.takeInt(u64, .little);
-        if (len > limits.snapshot_bytes_max) return error.StateMachineSnapshotInvalid;
+        if (len > journal_bytes_max) return error.StateMachineSnapshotInvalid;
         journal.text.resize(journal.gpa, @intCast(len)) catch return error.StateMachineFailed;
         try reader.readSliceAll(journal.text.items);
-    }
-
-    /// All lines, in memory of the caller.
-    fn copy(journal: *Journal, gpa: Allocator) Allocator.Error![]u8 {
-        journal.mutex.lockUncancelable(journal.io);
-        defer journal.mutex.unlock(journal.io);
-        return gpa.dupe(u8, journal.text.items);
+        journal.restored += 1;
     }
 };
 
@@ -100,6 +140,8 @@ const Arguments = struct {
     client: Io.net.IpAddress,
     voters: []NodeId,
     addresses: []synod.tcp.Address,
+    ahead: bool,
+    snapshot_every: u32,
 
     fn parse(arena: Allocator, args: []const []const u8) !Arguments {
         var node: ?NodeId = null;
@@ -107,6 +149,8 @@ const Arguments = struct {
         var client: ?Io.net.IpAddress = null;
         var voters: std.ArrayList(NodeId) = .empty;
         var addresses: std.ArrayList(synod.tcp.Address) = .empty;
+        var ahead = false;
+        var snapshot_every: u32 = 2 * 1024;
         var at: usize = 1;
         while (at + 1 < args.len) : (at += 2) {
             const value = args[at + 1];
@@ -116,6 +160,13 @@ const Arguments = struct {
                 dir = value;
             } else if (std.mem.eql(u8, args[at], "--client")) {
                 client = try .parseLiteral(value);
+            } else if (std.mem.eql(u8, args[at], "--ahead")) {
+                ahead = std.mem.eql(u8, value, "yes");
+            } else if (std.mem.eql(u8, args[at], "--snapshot-every")) {
+                snapshot_every = try std.fmt.parseInt(u32, value, 10);
+                if (snapshot_every == 0 or snapshot_every > log_limits.entries_max / 2) {
+                    return error.Usage;
+                }
             } else if (std.mem.eql(u8, args[at], "--peers")) {
                 var peers = std.mem.splitScalar(u8, value, ',');
                 while (peers.next()) |peer| {
@@ -133,6 +184,8 @@ const Arguments = struct {
             .client = client orelse return error.Usage,
             .voters = voters.items,
             .addresses = addresses.items,
+            .ahead = ahead,
+            .snapshot_every = snapshot_every,
         };
     }
 
@@ -160,9 +213,14 @@ pub fn main(init: std.process.Init) !void {
     node.journal = .{ .io = io, .gpa = gpa };
     defer node.journal.text.deinit(gpa);
     try Io.Dir.cwd().createDirPath(io, arguments.dir);
-    var dir = try Io.Dir.cwd().openDir(io, arguments.dir, .{ .iterate = true });
+    var dir = try Io.Dir.cwd().openDir(io, arguments.dir, .{});
     defer dir.close(io);
-    try node.log.open(io, gpa, dir, .{
+    const iterate: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true } };
+    var log_dir = try dir.createDirPathOpen(io, "log", iterate);
+    defer log_dir.close(io);
+    var snapshots_dir = try dir.createDirPathOpen(io, "snapshots", iterate);
+    defer snapshots_dir.close(io);
+    try node.log.open(io, gpa, log_dir, .{
         .limits = log_limits,
         .sync_policy = .full_fsync,
         .segment_bytes_max = 4 * 1024 * 1024,
@@ -183,19 +241,22 @@ pub fn main(init: std.process.Init) !void {
         .learners = &.{},
     };
     try configuration.validate(); // The peers have to be in order.
-    try node.host.init(io, gpa, &options_of(arguments.node), &configuration, .{
+    try node.host.init(io, gpa, &options_of(&arguments), &configuration, .{
         .store = node.log.store(),
         .transport = .init(&node.transport),
+        .file_transport = .init(&node.transport),
+        .dir = snapshots_dir,
         .application = node.journal.application(),
     });
     defer node.host.deinit(gpa);
+    node.journal.restored = 0; // Its own does not count.
     try serve(io, node, &arguments);
 }
 
-fn options_of(node: NodeId) synod.host.Options {
+fn options_of(arguments: *const Arguments) synod.host.Options {
     return .{
         .raft = .{
-            .id = node,
+            .id = arguments.node,
             .protocol_version = synod.types.protocol_version_current,
             .election_ticks = 15,
             .heartbeat_ticks = 3,
@@ -204,14 +265,15 @@ fn options_of(node: NodeId) synod.host.Options {
             .inflight_max = 16,
             .log_entries_max = log_limits.entries_max,
             .log_bytes_max = log_limits.data_bytes_max,
-            .snapshot_entries_min = 2 * 1024,
-            .snapshot_trailing = 512,
+            .snapshot_entries_min = arguments.snapshot_every,
+            .snapshot_trailing = arguments.snapshot_every / 4,
             .reads_max = 16,
             .message_limits = limits,
         },
         .tick_ms = 10,
         .record_bytes_max = line_bytes_max,
         .gather_bytes_max = 1024 * 1024,
+        .ahead = arguments.ahead,
     };
 }
 
@@ -280,45 +342,87 @@ fn client_serve(io: Io, stream: Io.net.Stream, node: *Node) Io.Cancelable!void {
 
 fn answer(node: *Node, line: []const u8, writer: *Io.Writer) !void {
     if (std.mem.startsWith(u8, line, "add ")) {
-        add(&node.host, line[4..]) catch |err| switch (err) {
+        const number = add(node, line[4..]) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return writer.print("error {t}\n", .{err}),
         };
-        return writer.writeAll("ok\n");
+        return if (number) |some| writer.print("ok {d}\n", .{some}) else writer.writeAll("ok\n");
     }
-    if (std.mem.eql(u8, line, "list")) {
-        node.host.read_barrier() catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => return writer.print("error {t}\n", .{err}),
-        };
-        return write_all_lines(node, writer);
-    }
-    if (std.mem.eql(u8, line, "peek")) return write_all_lines(node, writer);
+    if (std.mem.eql(u8, line, "list")) return write_all_lines(node, writer, true);
+    if (std.mem.eql(u8, line, "peek")) return write_all_lines(node, writer, false);
     if (std.mem.eql(u8, line, "status")) {
         const status = node.host.status_now();
-        return writer.print("{s} term={d} leader={d} applied={d} last={d}\n", .{
+        node.journal.mutex.lockUncancelable(node.journal.io);
+        const restored = node.journal.restored;
+        node.journal.mutex.unlock(node.journal.io);
+        return writer.print("{s} term={d} leader={d} applied={d} last={d} restored={d}\n", .{
             if (status.ready) "leader" else "follower",
             @backingInt(status.node.term),
             @backingInt(status.node.leader),
             @backingInt(status.node.applied_index),
             @backingInt(status.node.last_index),
+            restored,
         });
     }
     return writer.writeAll("error add, list, peek or status\n");
 }
 
-fn add(host: *Host, line: []const u8) !void {
-    const position = try host.append(line);
-    return host.wait(position, .{ .duration = .{
-        .raw = .fromSeconds(5),
-        .clock = .awake,
-    } });
+const patience: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+/// Returns when a majority has the line. The number of the line, if the journal is ahead.
+fn add(node: *Node, line: []const u8) !?u64 {
+    const host = &node.host;
+    if (!host.options.ahead) {
+        try host.wait(try host.append(line), patience);
+        return null;
+    }
+    const number, const position = while (true) {
+        try host.room_wait();
+        const journal = &node.journal;
+        journal.mutex.lockUncancelable(journal.io);
+        defer journal.mutex.unlock(journal.io);
+        switch (host.admission()) {
+            .admitted => {},
+            .wait_for_room => continue,
+            .not_leader => return error.NotLeader,
+        }
+        try journal.add(line);
+        // What this has changed is in the log now, or will be taken back.
+        break .{ journal.count, try host.append_now(line) };
+    };
+    try host.wait(position, patience);
+    return number;
 }
 
-fn write_all_lines(node: *Node, writer: *Io.Writer) !void {
-    const text = node.journal.copy(node.journal.gpa) catch
-        return writer.writeAll("error OutOfMemory\n");
+/// All lines. If `sure` nothing is missing that anybody was told of before, and nothing will ever
+/// be taken back.
+fn write_all_lines(node: *Node, writer: *Io.Writer, sure: bool) !void {
+    const text = lines_copy(node, sure) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return writer.print("error {t}\n", .{err}),
+    };
     defer node.journal.gpa.free(text);
     try writer.writeAll(text);
     try writer.writeAll(".\n");
+}
+
+fn lines_copy(node: *Node, sure: bool) ![]u8 {
+    const host = &node.host;
+    const journal = &node.journal;
+    const ahead = host.options.ahead;
+    // A journal that is behind has to come to what is known now. One that is ahead has all of it,
+    // and perhaps more than a majority has.
+    if (sure and !ahead) try host.read_barrier();
+    const text, const position = copied: {
+        journal.mutex.lockUncancelable(journal.io);
+        defer journal.mutex.unlock(journal.io);
+        const position = if (sure and ahead) try host.position_now() else null;
+        break :copied .{ try journal.gpa.dupe(u8, journal.text.items), position };
+    };
+    errdefer journal.gpa.free(text);
+    if (position) |some| {
+        try host.wait(some, patience);
+        try host.read_barrier();
+    }
+    return text;
 }

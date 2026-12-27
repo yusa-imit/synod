@@ -9,6 +9,8 @@
 //! Each node makes a connection to every other one and sends over that; it receives over those that
 //! the others make. So a connection has one direction, and nobody has to agree who makes it.
 //!
+//! A snapshot is a file, and goes over a connection that is made for it (`file_send`).
+//!
 //! `send` never waits. A task for each other node writes, one for each connection reads, one takes
 //! new connections, and one ends those whose other side has fallen silent.
 //!
@@ -22,7 +24,10 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
+const file_module = @import("tcp/file.zig");
+const hello_module = @import("tcp/hello.zig");
 const inbound_module = @import("tcp/inbound.zig");
+const interfaces = @import("interfaces.zig");
 const link_module = @import("tcp/link.zig");
 const socket = @import("tcp/socket.zig");
 const types = @import("types.zig");
@@ -70,12 +75,14 @@ pub const Transport = struct {
     tasks: Io.Group,
     server: *net.Server,
     receiver: Receiver,
-    /// Two for each other node, for its new connection may come before the old one has ended, and
-    /// some for whoever else tries the port.
+    /// Three for each other node, for its new connection may come before the old one has ended, and
+    /// it may send a file, and some for whoever else tries the port.
     inbounds: []Inbound,
     inbound_mutex: Io.Mutex,
     /// A connection has ended.
     inbound_free: Io.Condition,
+    /// Of the connection that a file goes over.
+    file_guard: socket.Guard,
 
     const strangers_max: u32 = 4;
 
@@ -93,7 +100,7 @@ pub const Transport = struct {
 
         const links = try gpa.alloc(Link, options.peers_max);
         errdefer gpa.free(links);
-        const inbounds = try gpa.alloc(Inbound, options.peers_max * 2 + strangers_max);
+        const inbounds = try gpa.alloc(Inbound, options.peers_max * 3 + strangers_max);
         errdefer gpa.free(inbounds);
         transport.* = .{
             .io = io,
@@ -121,6 +128,7 @@ pub const Transport = struct {
             .inbounds = inbounds,
             .inbound_mutex = .init,
             .inbound_free = .init,
+            .file_guard = .{},
         };
         var links_done: usize = 0;
         errdefer for (links[0..links_done]) |*link| link.deinit(gpa);
@@ -147,7 +155,7 @@ pub const Transport = struct {
         assert(options.limits.entries_max > 0);
     }
 
-    /// Precondition: not running.
+    /// Precondition: not running, and nobody in a call of it.
     pub fn deinit(transport: *Transport, gpa: Allocator) void {
         assert(!transport.running);
         for (transport.inbounds) |*inbound| inbound.deinit(gpa);
@@ -190,6 +198,7 @@ pub const Transport = struct {
             if (!transport.running) return;
             transport.running = false;
         }
+        transport.file_guard.shut(io);
         // Without the mutex: a task may wait for the receiver, and that for `peer_set`.
         transport.tasks_end();
     }
@@ -256,6 +265,56 @@ pub const Transport = struct {
 
     /// The link of `node`, or if that is `.none`, one that is free. It may have changed since,
     /// unless the caller holds `mutex`.
+    /// `interfaces.FileTransport`. The file goes over a connection of its own, in the task of the
+    /// caller. One at a time.
+    pub fn file_send(
+        transport: *Transport,
+        to: NodeId,
+        file: *const interfaces.SnapshotFile,
+        reader: *Io.Reader,
+    ) interfaces.FileTransport.SendError!void {
+        const io = transport.io;
+        const settings = &transport.link_settings;
+        var host: [Address.host_bytes_max]u8 = undefined;
+        const link = transport.link_of(to) orelse return error.FileNotDelivered;
+        const address = link.address_of(io, to, &host) orelse return error.FileNotDelivered;
+        const stream = address.dial(io, settings.connect_ms) catch |err| return file_error(err);
+        defer stream.close(io);
+        transport.file_guard.arm(io, stream, socket.now_ms(io) + settings.silence_ms);
+        defer transport.file_guard.disarm(io);
+        // `stop` has shut the guard, or will find it.
+        if (!transport.is_running()) return error.FileNotDelivered;
+
+        const hello = hello_module.encode(&.{
+            .cluster = settings.cluster,
+            .from = settings.self,
+            .to = to,
+            .kind = .file,
+        });
+        const guard = &transport.file_guard;
+        socket.write_all(io, stream, &hello, guard, settings.silence_ms) catch |err|
+            return file_error(err);
+        var answer: [1]u8 = undefined;
+        socket.read_all(io, stream, &answer) catch |err| return file_error(err);
+        if (answer[0] != @backingInt(Answer.accepted)) return error.FileNotDelivered;
+        const sending: file_module.Sending = .{
+            .settings = settings,
+            .guard = guard,
+            .stream = stream,
+        };
+        return sending.run(io, file, reader);
+    }
+
+    fn file_error(err: socket.Error) interfaces.FileTransport.SendError {
+        return if (err == error.Canceled) error.Canceled else error.FileNotDelivered;
+    }
+
+    fn is_running(transport: *Transport) bool {
+        transport.mutex.lockUncancelable(transport.io);
+        defer transport.mutex.unlock(transport.io);
+        return transport.running;
+    }
+
     fn link_of(transport: *Transport, node: NodeId) ?*Link {
         for (transport.links) |*link| {
             if (@atomicLoad(NodeId, &link.node, .monotonic) == node) return link;
@@ -270,6 +329,7 @@ pub const Transport = struct {
         while (true) {
             try socket.timeout_of(period_ms).sleep(io);
             const time_ms = socket.now_ms(io);
+            transport.file_guard.shut_if_late(io, time_ms);
             for (transport.links) |*link| link.guard.shut_if_late(io, time_ms);
             for (transport.inbounds) |*inbound| inbound.guard.shut_if_late(io, time_ms);
         }
@@ -306,6 +366,7 @@ pub const Transport = struct {
             if (inbound.used) continue;
             inbound.used = true;
             inbound.from = .none;
+            inbound.kind = .messages;
             inbound.guard.arm(io, stream, deadline_ms);
             return inbound;
         }
@@ -344,20 +405,22 @@ pub const Transport = struct {
         const io = transport.io;
         const settings = &transport.inbound_settings;
         socket.set_nodelay(stream);
-        const from = try inbound.greet(io, stream, settings) orelse return;
-        try transport.inbound_claim(inbound, from);
+        const hello = try inbound.greet(io, stream, settings) orelse return;
+        const from = hello.from;
+        try transport.inbound_claim(inbound, from, hello.kind);
         // It is there, so the connection to it can be made as well.
         if (transport.link_of(from)) |link| link.wake(io);
-        try inbound.read_loop(io, stream, settings, transport.receiver);
+        try inbound.serve(io, stream, settings, transport.receiver);
     }
 
-    /// Makes `inbound` the one connection of `from`. An older one has been given up by that node,
-    /// so it is ended. Its last message may still be with the receiver, and is waited for: the
-    /// messages of one node arrive one after the other.
+    /// Makes `inbound` the one connection of `from` for this kind of thing. An older one has been
+    /// given up by that node, so it is ended. Its last message may still be with the receiver, and
+    /// is waited for: the messages of one node arrive one after the other.
     fn inbound_claim(
         transport: *Transport,
         inbound: *Inbound,
         from: NodeId,
+        kind: hello_module.Kind,
     ) socket.Error!void {
         const io = transport.io;
         const until_ms = socket.now_ms(io) + transport.link_settings.silence_ms;
@@ -365,11 +428,12 @@ pub const Transport = struct {
         defer transport.inbound_mutex.unlock(io);
         while (true) {
             for (transport.inbounds) |*other| {
-                if (!other.used or other.from != from) continue;
+                if (!other.used or other.from != from or other.kind != kind) continue;
                 other.guard.shut(io);
                 break;
             } else {
                 inbound.from = from;
+                inbound.kind = kind;
                 return;
             }
             const until = socket.deadline_of(until_ms);

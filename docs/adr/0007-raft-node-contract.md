@@ -103,7 +103,7 @@ pub const Driver = struct { // src/driver.zig, the std.Io boundary (ADR-002)
   Proposals, received `AppendRequest.entries`, and `Restore.entries` are copied in; `log.Log`
   borrows from it; `truncate` reclaims the suffix. `LogStore.append` copies, `Transport.send`
   encodes, `StateMachine.apply` borrows for the call. `ProposeTooLarge` is data above
-  `entry_bytes_max`; `ProposeLogFull`, no byte left, or a quarter of the slots or fewer
+  `entry_bytes_max`; `ProposeLogFull`, no byte left, or an eighth of the slots or fewer
   (ADR-009, "A log that runs full"). Of an `AppendRequest` that would overflow, a follower stores
   and acks the prefix that fits; if nothing does, it truncates nothing and does not reply (else
   the leader would resend the same tail on every reply), and the round timeout paces the retry.

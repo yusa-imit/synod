@@ -207,11 +207,33 @@ pub const Link = struct {
         }
     }
 
-    /// Waits until this link is for some node. The name of its host is copied into `host`.
+    /// Waits until this link is for some node.
     fn target_wait(link: *Link, io: Io, host: *[Address.host_bytes_max]u8) Io.Cancelable!Target {
         try link.mutex.lock(io);
         defer link.mutex.unlock(io);
         while (link.node == .none) try link.changed.wait(io, &link.mutex);
+        link.awake = false;
+        return .{
+            .node = link.node,
+            .version = link.version,
+            .address = link.address_copy(host),
+        };
+    }
+
+    /// The address of `node`, or null if this link is for another one by now.
+    pub fn address_of(
+        link: *Link,
+        io: Io,
+        node: NodeId,
+        host: *[Address.host_bytes_max]u8,
+    ) ?Address {
+        link.mutex.lockUncancelable(io);
+        defer link.mutex.unlock(io);
+        return if (link.node == node) link.address_copy(host) else null;
+    }
+
+    /// The name of its host is copied into `host`. Precondition: `mutex` held.
+    fn address_copy(link: *const Link, host: *[Address.host_bytes_max]u8) Address {
         var address = link.address;
         switch (address) {
             .ip => {},
@@ -221,8 +243,7 @@ pub const Link = struct {
                 name.host.bytes = host[0..len];
             },
         }
-        link.awake = false;
-        return .{ .node = link.node, .version = link.version, .address = address };
+        return address;
     }
 
     /// Waits before the next try: `retry_ms_min` in any case, so that two nodes that cannot go on
@@ -256,6 +277,7 @@ pub const Link = struct {
             .cluster = settings.cluster,
             .from = settings.self,
             .to = target.node,
+            .kind = .messages,
         });
         try socket.write_all(io, stream, &hello, &link.guard, settings.silence_ms);
         var answer: [1]u8 = undefined;

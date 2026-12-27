@@ -308,8 +308,8 @@ test "churn: a full log swallows proposals, latches nothing and counts only acce
     try fx.step_checked(io, &simulation, 3_000, 80_000); // No error: ProposeLogFull is not one.
 
     const stats = simulation.stats();
-    // Proposals leave a quarter of the slots free.
-    const capacity: u64 = options.raft.log_entries_max / 4 * 3;
+    // Proposals leave an eighth of the slots free.
+    const capacity: u64 = options.raft.log_entries_max / 8 * 7;
     try testing.expectEqual(capacity - 1, stats.proposed); // The no-op takes the first slot.
     const leader = fx.leader_among(&simulation, &three).?;
     try testing.expectEqual(capacity, @backingInt(simulation.status(leader).?.last_index));

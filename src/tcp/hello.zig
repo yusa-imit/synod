@@ -1,11 +1,11 @@
 //! synod.tcp.hello — The first bytes on a connection between two nodes (ADR-011).
 //!
-//! A connection carries messages one way, from the node that made it. That node begins with a
-//! hello, and the other answers with one byte before anything else goes over it:
+//! A connection carries messages or a file one way, from the node that made it. That node begins
+//! with a hello, and the other answers with one byte before anything else goes over it:
 //!
 //!      0  magic     8 bytes, "synodtcp"
 //!      8  version   u32, `version`
-//!     12  reserved  u32, zero
+//!     12  kind      u32, `Kind`
 //!     16  cluster   u64
 //!     24  from      u64
 //!     32  to        u64
@@ -26,10 +26,14 @@ pub const size: u32 = 40;
 pub const version: u32 = 1;
 const magic = "synodtcp";
 
+/// What comes after the hello: frames (`link.zig`), or one file (`file.zig`).
+pub const Kind = enum(u32) { messages = 0, file = 1 };
+
 pub const Hello = struct {
     cluster: u64,
     from: NodeId,
     to: NodeId,
+    kind: Kind,
 };
 
 /// The byte that answers a hello.
@@ -49,6 +53,7 @@ pub fn encode(hello: *const Hello) [size]u8 {
     var bytes: [size]u8 = @splat(0);
     @memcpy(bytes[0..magic.len], magic);
     std.mem.writeInt(u32, bytes[8..12], version, .little);
+    std.mem.writeInt(u32, bytes[12..16], @backingInt(hello.kind), .little);
     std.mem.writeInt(u64, bytes[16..24], hello.cluster, .little);
     std.mem.writeInt(u64, bytes[24..32], @backingInt(hello.from), .little);
     std.mem.writeInt(u64, bytes[32..40], @backingInt(hello.to), .little);
@@ -59,8 +64,10 @@ pub fn encode(hello: *const Hello) [size]u8 {
 pub fn decode(bytes: *const [size]u8) ?Hello {
     if (!std.mem.eql(u8, bytes[0..magic.len], magic)) return null;
     if (std.mem.readInt(u32, bytes[8..12], .little) != version) return null;
-    if (std.mem.readInt(u32, bytes[12..16], .little) != 0) return null;
+    const kind = std.enums.fromInt(Kind, std.mem.readInt(u32, bytes[12..16], .little)) orelse
+        return null;
     return .{
+        .kind = kind,
         .cluster = std.mem.readInt(u64, bytes[16..24], .little),
         .from = @fromBackingInt(std.mem.readInt(u64, bytes[24..32], .little)),
         .to = @fromBackingInt(std.mem.readInt(u64, bytes[32..40], .little)),
@@ -83,6 +90,7 @@ test "hello: comes back as it was, and anything else is refused" {
         .cluster = 7,
         .from = @fromBackingInt(1),
         .to = @fromBackingInt(2),
+        .kind = .file,
     };
     const bytes = encode(&hello);
     try testing.expectEqualDeep(@as(?Hello, hello), decode(&bytes));
@@ -94,7 +102,7 @@ test "hello: comes back as it was, and anything else is refused" {
     try testing.expectEqual(Answer.node, answer(&bytes, 7, @fromBackingInt(1)));
     for (0..16) |at| {
         var changed = bytes;
-        changed[at] ^= 1;
+        changed[at] ^= 2; // Neither of the two kinds becomes the other.
         try testing.expectEqual(Answer.version, answer(&changed, 7, two));
     }
 }
