@@ -5,7 +5,7 @@
 synod의 중심은 I/O를 전혀 하지 않는 순수 상태기계 Raft 코어다(선출, 로그 복제, 스냅샷, 조인트 합의
 멤버십, ReadIndex 읽기). 네트워크·디스크·시계는 vtable로 주입하고, 같은 코어를 결정론적 시뮬레이터가
 메시지 유실, 분할, 크래시, 멤버십 변경 속에서 돌려 안전성과 선형화 가능성을 확인한다. silica와
-zoltraak의 복제가 이 위에 놓일 예정이며, 아직 어느 쪽에도 붙지 않았다. SWIM 멤버십, φ-accrual 장애
+zoltraak이 이것으로 서버 세 대를 한 묶음으로 돌린다. SWIM 멤버십, φ-accrual 장애
 감지기, 하이브리드 논리 시계는 계획뿐이다(`docs/PRD.md`).
 
 [![CI](https://github.com/yusa-imit/synod/workflows/CI/badge.svg)](https://github.com/yusa-imit/synod/actions)
@@ -30,8 +30,9 @@ One that has its data on a disk itself starts again from there, and is copied on
 has fallen behind (`docs/adr/0014-application-with-a-disk.md`).
 
 Not there yet: lease reads, SWIM `membership`, `detector` and `clock`, which are stubs
-(`error.NotImplemented`). No program runs synod in production. Treat it as a pre-release consensus
-core.
+(`error.NotImplemented`). [zoltraak](https://github.com/yusa-imit/zoltraak) and
+[silica](https://github.com/yusa-imit/silica) run on it, and both are experimental. So is synod: no
+program runs it in production.
 
 ## Modules
 
@@ -56,12 +57,11 @@ core.
 
 ## Install
 
-`v0.2.0` contains only the scaffold; `v0.3.0` is the first release with Phase 1 code
-(types, interfaces, log, in-memory store); `v0.4.0` adds the Phase 2 Raft core and driver;
-`v0.5.0` adds the Phase 3 deterministic simulator. To fetch a tag:
+`v0.6.0` needs Zig 0.17.1, and `v0.5.0` is the last one for Zig 0.16. The [changelog](CHANGELOG.md) says
+what each one has.
 
 ```bash
-zig fetch --save https://github.com/yusa-imit/synod/archive/refs/tags/v0.5.0.tar.gz
+zig fetch --save https://github.com/yusa-imit/synod/archive/refs/tags/v0.6.0.tar.gz
 ```
 
 ```zig
