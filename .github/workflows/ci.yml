@@ -39,6 +39,8 @@ jobs:
         run: timeout 600 zig build test-kill -Doptimize=ReleaseSafe
       - name: Simulator sweep (1000 seeds)
         run: zig build sim -Dseeds=1000
+      - name: Simulator sweep with the settings of zoltraak (100 seeds)
+        run: zig build sim -Dseeds=100 -Dlike=zoltraak
       - name: Simulator sweep catches planted faults
         run: |
           set -o pipefail
