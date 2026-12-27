@@ -7,9 +7,9 @@
     // (docs/adr/0010-strata-disk-log.md). `synod` itself depends on nothing (ADR-001).
     .dependencies = .{
         .strata = .{
-            // No release of it has the log without pages yet, so this is a commit of its main
-            .url = "https://github.com/yusa-imit/strata/archive/3c3b8746eea2cf086b9b0e3356a7900385e087a0.tar.gz",
-            .hash = "strata-0.6.0-eginAXdOHwBBbHK8GZzV46hU1ViX7m-mlsOul4X_7IVz",
+            // The commit of its release v0.7.0
+            .url = "https://github.com/yusa-imit/strata/archive/e3cd8f0cc7626d0393a13947edfd037847b072a8.tar.gz",
+            .hash = "strata-0.7.0-eginAcxUIACL0midq_uFuDzyomIpiY0bccnL0YGIYAZy",
             .lazy = true,
         },
     },
