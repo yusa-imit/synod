@@ -55,6 +55,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `synod.group` is what a replicated server does about the servers of its group: their list as a part
+  of the data, with their addresses, and how one comes or goes
+  (`docs/adr/0015-servers-of-a-group.md`).
 - `host.Application.Keep` is for an application that keeps its data on a disk itself, as silica does.
   A snapshot of it is a few bytes, a node starts again from what the application has, and all of the
   data is only written for a node that has fallen behind the log
