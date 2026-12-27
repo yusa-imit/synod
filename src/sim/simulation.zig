@@ -88,6 +88,8 @@ pub const Plant = enum(u8) {
     restore_drops_key = 6,
     /// Needs `Workload.Reads.index`.
     stale_read = 7,
+    /// Needs `Options.snapshots_later`.
+    held_drifts = 8,
 };
 
 /// Seeded fault draws (ADR-008 `Faults`, the crash subset of item 5; item 6 adds the partition
@@ -143,6 +145,9 @@ pub const Options = struct {
     faults: Faults,
     proposals: Proposals,
     changes: Changes = .none,
+    /// Snapshots are written while the node goes on (`StateMachine.SnapshotError.SnapshotLater`):
+    /// at each tick a quarter of those that wait are done, and now and then one fails.
+    snapshots_later: bool = false,
     /// After the run, everything is mended and the cluster gets so much time at most to agree
     /// (`Simulation.settle`); 0 to end without it.
     settle_ms_max: u64 = 0,
@@ -288,6 +293,9 @@ pub const Stats = struct {
     /// Snapshots a driver took and saved, and snapshots a follower installed.
     snapshots: u64,
     installs: u64,
+    /// Of the snapshots, those that came when more had been applied, and asked for but never came.
+    snapshots_late: u64,
+    snapshots_abandoned: u64,
     /// Membership changes that a leader has begun. It begins none before the last one is over.
     changes: u64,
     workload: Workload.Stats,
@@ -391,6 +399,8 @@ pub const Simulation = struct {
     changes_prng: Prng,
     change_next_ms: u64,
     changes: u64,
+    /// Draws when a snapshot is written (`derive_seed(.faults, 2)`).
+    snapshots_prng: Prng,
     /// `settle` has begun: no new faults and no new work.
     settling: bool,
     /// Snapshots saved and installed, and what the checker was told about each node.
@@ -472,6 +482,7 @@ pub const Simulation = struct {
     /// Seeds the fault and proposal streams and draws the first fault and proposal times.
     fn schedule_start(simulation: *Simulation, options: *const Options) void {
         simulation.faults_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 0));
+        simulation.snapshots_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 2));
         simulation.fault_next_ms = std.math.maxInt(u64);
         simulation.workload_prng = Prng.init(prng_module.derive_seed(options.seed, .workload, 0));
         simulation.propose_next_ms = std.math.maxInt(u64);
@@ -765,6 +776,8 @@ pub const Simulation = struct {
             .proposed = simulation.proposed,
             .snapshots = simulation.snapshots.saved,
             .installs = simulation.snapshots.installs,
+            .snapshots_late = simulation.snapshots.late,
+            .snapshots_abandoned = simulation.snapshots.abandoned,
             .changes = simulation.changes,
             .workload = simulation.workload.stats(),
             .network = simulation.network.stats(),
@@ -881,6 +894,7 @@ pub const Simulation = struct {
                     };
                     simulation.reads_collect(@intCast(slot));
                 }
+                try simulation.snapshots_come(io);
                 try simulation.check_cut();
             },
             .restart => try simulation.node_restart(io, event.slot),
@@ -893,6 +907,25 @@ pub const Simulation = struct {
             .propose => try simulation.propose_draw(io),
             .command => try simulation.command_draw(io),
             .change => try simulation.change_draw(io),
+        }
+    }
+
+    /// Some of the snapshots that nodes wait for are written now, or have failed.
+    fn snapshots_come(simulation: *Simulation, io: Io) Error!void {
+        for (0..simulation.options.nodes_count) |slot| {
+            const sim_node = &simulation.nodes[slot];
+            if (sim_node.down or !sim_node.kv.holds) continue;
+            assert(sim_node.driver.snapshot_awaited() != null);
+            const draw = simulation.snapshots_prng.uint_less_than(32);
+            if (draw == 0) {
+                _ = sim_node.kv.held_take();
+                sim_node.driver.snapshot_abandon();
+                simulation.snapshots.abandoned += 1;
+            } else if (draw <= 8) {
+                sim_node.driver.snapshot_finish(io, sim_node.kv.held_take()) catch |err| {
+                    try simulation.node_fault(io, @intCast(slot), err);
+                };
+            }
         }
     }
 
@@ -1267,6 +1300,7 @@ pub const Simulation = struct {
         try sim_node.kv.init(gpa, .{
             .keys_count = simulation.options.workload.keys_count,
             .applied_max = config.log_entries_max,
+            .snapshots_later = simulation.options.snapshots_later,
             .fault = kv_fault_of(simulation.options.plant),
         });
         errdefer sim_node.kv.deinit(gpa);
@@ -1332,6 +1366,7 @@ fn fault_of(plant: Plant) Network.Fault {
         .ack_uncommitted => .none,
         .restore_drops_key => .none,
         .stale_read => .none,
+        .held_drifts => .none,
     };
 }
 
@@ -1339,6 +1374,7 @@ fn fault_of(plant: Plant) Network.Fault {
 fn kv_fault_of(plant: Plant) KvStateMachine.Fault {
     return switch (plant) {
         .restore_drops_key => .restore_drops_key,
+        .held_drifts => .held_drifts,
         .none, .forge_votes, .flip_data, .lose_synced_hard_state => .none,
         .ack_uncommitted, .stale_read => .none,
     };
@@ -1348,7 +1384,7 @@ fn kv_fault_of(plant: Plant) KvStateMachine.Fault {
 fn store_fault_of(plant: Plant) CrashStore.Fault {
     return switch (plant) {
         .none, .forge_votes, .flip_data, .ack_uncommitted => .none,
-        .restore_drops_key, .stale_read => .none,
+        .restore_drops_key, .stale_read, .held_drifts => .none,
         .lose_synced_hard_state => .lose_synced_hard_state,
     };
 }

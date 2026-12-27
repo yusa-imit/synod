@@ -173,17 +173,21 @@ pub const Progress = struct {
         assert(!p.can_send());
     }
 
-    /// The follower acked an installed snapshot at `match_index`. Only the ack of exactly the
-    /// snapshot in flight (`match_index == next - 1`, state `.snapshot`) counts: then `match`
-    /// is `match_index`, `next` stays past it, nothing is in flight and the state is `.probe`.
-    /// Anything else changes nothing and returns false.
+    /// The follower acked an installed snapshot at `match_index`. It counts in state `.snapshot`
+    /// if it is above `match` and not above the one in flight (`next - 1`). It may be an older
+    /// one: a big snapshot takes long to arrive, and the node has taken the next meanwhile. A
+    /// snapshot holds only what is committed, so whoever has it has the same log up to there.
+    /// Then `match` is `match_index`, `next` the index after it, nothing is in flight and the
+    /// state is `.probe`. Anything else changes nothing and returns false.
     pub fn on_snapshot_acked(p: *Progress, match_index: Index) bool {
         assert(@backingInt(p.next) >= 1);
         assert(p.inflight_count <= p.inflight_max);
         if (p.state != .snapshot) return false;
-        if (@backingInt(match_index) != @backingInt(p.next) - 1) return false;
+        if (@backingInt(match_index) >= @backingInt(p.next)) return false;
+        if (@backingInt(match_index) <= @backingInt(p.match)) return false;
 
         p.match = match_index;
+        p.next = match_index.next();
         p.state = .probe;
         p.inflight_count = 0;
         assert(@backingInt(p.next) > @backingInt(p.match));

@@ -53,6 +53,7 @@ jobs:
           catches restore_drops_key StateMachineSafety
           catches ack_uncommitted Linearizability
           catches stale_read Linearizability
+          catches held_drifts StateMachineSafety
 
   cross-compile:
     name: Cross-compile (${{ matrix.target }})

@@ -74,6 +74,8 @@ pub const Summary = struct {
     applied: u64,
     snapshots: u64,
     installs: u64,
+    snapshots_late: u64,
+    snapshots_abandoned: u64,
     changes: u64,
 
     pub const zero: Summary = std.mem.zeroes(Summary);
@@ -88,6 +90,8 @@ pub const Summary = struct {
         summary.applied += stats.applied;
         summary.snapshots += stats.snapshots;
         summary.installs += stats.installs;
+        summary.snapshots_late += stats.snapshots_late;
+        summary.snapshots_abandoned += stats.snapshots_abandoned;
         summary.changes += stats.changes;
     }
 
@@ -186,8 +190,9 @@ fn parse_u64(value: []const u8) ParseError!u64 {
 /// The nodes take a snapshot every 8, 16 or 32 entries and keep none, a quarter or half of them
 /// below it. Every eighth seed takes none, so that its log runs full. Half of the seeds change the
 /// members of the cluster, and half read by ReadIndex instead of through the log. A fifth of those
-/// with snapshots have room for the bytes of few entries, fewer than make a snapshot due. In the
-/// end the cluster is mended and has to agree, unless its log is full.
+/// with snapshots have room for the bytes of few entries, fewer than make a snapshot due. Three of
+/// seven write their snapshots while they go on. In the end the cluster is mended and has to agree,
+/// unless its log is full.
 pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     var options = sim.Options.sweep(seed);
     options.plant = plant;
@@ -212,6 +217,10 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     }
     if (seed % 5 == 2 and options.raft.snapshot_entries_min > 0) {
         options.raft.log_bytes_max = 12 * options.raft.message_limits.entry_bytes_max;
+    }
+    // Only a snapshot that is written later can have something later in it.
+    if (options.raft.snapshot_entries_min > 0) {
+        options.snapshots_later = seed % 7 < 3 or plant == .held_drifts;
     }
     // Only a ReadIndex read can be stale.
     if (seed / 4 % 2 == 1 or plant == .stale_read) options.workload.reads = .index;
@@ -309,11 +318,14 @@ pub fn write_outcome(out: *Io.Writer, config: *const Config, outcome: *const Out
             assert(summary.seeds == config.seeds_count);
             try out.print("sim: ok: {d} seeds [{d}, {d}), {d} ms each: events={d} crashes={d} " ++
                 "partitions={d} truncates={d} proposed={d} applied={d} snapshots={d} " ++
-                "installs={d} changes={d}\n", .{
-                summary.seeds,      config.seed_first, config.seed_first + config.seeds_count,
-                config.duration_ms, summary.events,    summary.crashes,
-                summary.partitions, summary.truncates, summary.proposed,
-                summary.applied,    summary.snapshots, summary.installs,
+                "late={d} abandoned={d} installs={d} changes={d}\n", .{
+                summary.seeds,                          config.seed_first,
+                config.seed_first + config.seeds_count, config.duration_ms,
+                summary.events,                         summary.crashes,
+                summary.partitions,                     summary.truncates,
+                summary.proposed,                       summary.applied,
+                summary.snapshots,                      summary.snapshots_late,
+                summary.snapshots_abandoned,            summary.installs,
                 summary.changes,
             });
         },
@@ -536,6 +548,8 @@ test "write_outcome: a green sweep prints the totals" {
         .applied = 5,
         .snapshots = 6,
         .installs = 0,
+        .snapshots_late = 2,
+        .snapshots_abandoned = 1,
         .changes = 7,
     } };
     try testing.expectEqualStrings("installs", outcome.passed.unused().?);

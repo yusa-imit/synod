@@ -287,8 +287,8 @@ pub fn step_response(node: *Node, reply: *const AppendResponse) void {
 const effects_response_max: u32 = 4;
 
 /// Handles one `install_snapshot_response`. Preconditions: the node leads and the response is at
-/// our term. Only the ack of exactly the snapshot in flight counts (`Progress.on_snapshot_acked`,
-/// keyed by our own `next`, never trusted from the peer); it resumes the peer at `match + 1`.
+/// our term. Only the ack of a snapshot of ours counts, the one in flight or an older one that is
+/// news (`Progress.on_snapshot_acked`); it resumes the peer at `match + 1`.
 pub fn step_snapshot_response(node: *Node, reply: *const SnapshotResponse) void {
     assert(node.role == .leader);
     assert(reply.header.term == node.term);

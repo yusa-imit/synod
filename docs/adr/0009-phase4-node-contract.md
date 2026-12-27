@@ -52,7 +52,8 @@ pub const Restore = struct { hard_state: HardState,
 pub const Input = union(enum) { message: *const Message, tick, propose: []const u8,
     conf_change: *const Configuration, // target C_new and learners, settled; leader only
     read_index: u64, // ctx, echoed in `Read`; leader only
-    snapshot_saved: Index }; // the pending snapshot_due, saved and synced; emits nothing
+    snapshot_saved: Index, // the pending snapshot_due, saved and synced; emits nothing
+    snapshot_abandoned: Index }; // it never comes; emits nothing, a later step names another
 pub const Read = struct { ctx: u64, index: Index };
 pub const SnapshotSend = struct { header: Header, snapshot: log.Base };
 pub const SnapshotDue = struct { snapshot: log.Base, configuration: Configuration };
@@ -115,6 +116,16 @@ snapshot_trailing)` and re-packs bytes. The store keeps nothing at or below `ind
 keeps `snapshot_trailing` entries for slightly lagging peers. `check_invariants` adds
 `log.base <= snapshot_index <= applied` (`InvariantBaseBeyondApplied`).
 
+**Snapshots that take their time (added for the host, ADR-012).** Writing the state of a database
+takes seconds, and a leader that is silent for so long is replaced. So a state machine may answer
+`SnapshotLater`: it holds the state as of that entry and writes it while the node goes on. The
+driver saves what it is given with `snapshot_finish`, as of the index of the due, however much has
+been applied since; nothing is compacted before. If the writing fails, `snapshot_abandon` tells the
+node (`Input.snapshot_abandoned`), and its next step names a new due. A snapshot of a leader that is
+installed meanwhile takes the place of the one that is awaited (`Driver.snapshot_awaited`). A crash
+forgets it. The log has to have room for what is appended while a snapshot is written, or proposals
+are refused until it is done.
+
 **A log that runs full (added in item 10).** A log is tight when a quarter or less of its slots or
 bytes is free, or the largest entry would not fit. Then a snapshot is due however few entries it
 covers, and `snapshot_trailing` entries are kept only if that leaves it no longer tight; a later
@@ -128,8 +139,9 @@ a cluster that stops for good though every node is up.
 
 **InstallSnapshot (item 5).** Progress (internal) gains `State.snapshot`, `on_snapshot_sent(p,
 snapshot_index) void` (`next = index + 1`, one in flight) and `on_snapshot_acked(p, match_index)
-bool` (only `match_index == next - 1`; then `match`, `next = match + 1`, `.probe`); 32 bytes
-still. A peer with `next <= log.base.index` gets one `send_snapshot` and a `Round` record
+bool` (`match < match_index < next`; then `match`, `next = match + 1`, `.probe`); 32 bytes
+still. It was `match_index == next - 1` only: a snapshot that takes long to arrive is acked when a
+newer one is the last that was sent, and what the peer has is true all the same. A peer with `next <= log.base.index` gets one `send_snapshot` and a `Round` record
 that expires after `election_ticks` (then `on_timeout`, resent). The driver builds
 `install_snapshot` from `load_snapshot()`; a missing or mismatched record is `StoreCorrupt`.
 A follower: term rules first; a configuration over `Config` caps is `Conf*` before any

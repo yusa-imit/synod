@@ -71,12 +71,17 @@ pub const Tracker = struct {
     /// Snapshots saved and confirmed, and snapshots followers installed (`Stats`).
     saved: u64,
     installs: u64,
+    /// Of those saved, the ones that came when more had been applied, and those that never came.
+    late: u64,
+    abandoned: u64,
 
     pub const empty: Tracker = .{
         .snapshot_seen = @splat(0),
         .restores_seen = @splat(0),
         .saved = 0,
         .installs = 0,
+        .late = 0,
+        .abandoned = 0,
     };
 
     /// Classifies what changed at node `slot` since the last call and updates the totals.
@@ -107,10 +112,11 @@ pub const Tracker = struct {
 
     /// Reports node `slot`'s change after an event to `checker`: an install moves its applied
     /// index first, then the state digest at the snapshot index is compared with every other
-    /// node's. Precondition: `applied_index` is where the state machine stands. A changed
-    /// snapshot index always equals `applied_index` here: the node emits `snapshot_due` last in
-    /// the step that applied through its index and the driver confirms it in the same poll
-    /// (ADR-009), and an install applies nothing above its index before the event ends.
+    /// node's. Precondition: `applied_index` is where the state machine stands. A snapshot index
+    /// that changed equals `applied_index` here, unless the state machine takes its time with
+    /// snapshots: the node emits `snapshot_due` last in the step that applied through its index and
+    /// the driver confirms it in the same poll (ADR-009), and an install applies nothing above its
+    /// index before the event ends.
     pub fn report(
         tracker: *Tracker,
         checker: *Checker,
@@ -122,6 +128,10 @@ pub const Tracker = struct {
         if (change == .none) return;
 
         assert(status.snapshot_index != .zero);
+        if (change == .saved and kv.held.len > 0) {
+            if (status.applied_index != status.snapshot_index) tracker.late += 1;
+            return checker.state_digest(slot, status.snapshot_index, kv.held_digest);
+        }
         assert(status.applied_index == status.snapshot_index); // Nothing applies after it.
         if (change == .installed) try checker.installed(slot, status.snapshot_index);
         try checker.state_digest(slot, status.applied_index, kv.digest());
