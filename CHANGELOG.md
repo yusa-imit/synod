@@ -5,159 +5,96 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
-### Fixed
+## [0.6.0] - 2026-12-27
 
-- An application that keeps its data itself (`Application.keep`) got all of a snapshot whose file the disk
-  had damaged since it was written, and had committed it by the time the host noticed. The host reads
-  the file once before it hands it over.
-- A cluster could be left without a leader for good after a membership change, though every node
-  was up. A node ignored whoever was not in its own configuration, so one that had been away
-  during a change never followed the leader that the change had brought, and a new member did not
-  vote before it had the entry that added it. A node that an uncommitted change drops never asked
-  for votes, though nobody else could win if only it held that entry. Messages now count whatever
-  the receiver's configuration says of the sender (thesis §4.1), and such a node campaigns until
-  the change is committed.
-- A cluster whose log had run full stopped for good: a new leader found no slot for the first
-  entry of its term, without which it commits nothing, and a snapshot was due only after
-  `snapshot_entries_min` entries, however few of them the bytes allowed. Proposals now leave an
-  eighth of the slots free (`ProposeLogFull` comes that much earlier), the first entry is tried
-  again on every tick, a log that runs out of slots or bytes makes a snapshot due at once, and a
-  follower that has no room for a batch still takes its commit index.
-- A follower with room for some of a batch, but not for all of it, took nothing, and as its log was
-  not full it did nothing to make room either: it stayed behind for as long as the leader had
-  that much to send. It takes and acknowledges what fits.
-- A leader that was cut off from the others went on leading, and took proposals that it could never
-  commit, until it heard from them again. It steps down when no quorum has answered it for an
-  election timeout (thesis §6.2).
-- A peer whose window was full, or that was being sent a snapshot, heard nothing from its leader
-  meanwhile and could call an election. It gets heartbeats now.
-- A leader whose messages took longer than a heartbeat to come back never got further than its
-  election: it asked a peer where to go on, asked again on the next heartbeat, and threw away the
-  answer to the first question. No entry of its term was committed. The answer to any of these
-  counts now, and only the first one carries entries.
-- A leader took one round trip for every entry that a follower's log was shorter than its own, only
-  to find out where to go on: seconds or minutes for one that had been away. A follower says now
-  where its log ends (`Conflict`), and the leader goes there at once.
-- A ReadIndex read waited for the next heartbeat. It asks the quorum at once and takes one round
-  trip, two at most when many come together.
+synod can run a program on several machines now: it has a network, a disk, and a host that runs a node
+for a whole program. silica and zoltraak use it to go on when one of three servers is gone. The core
+has snapshots, changes of the members, and reads that see every write.
+
+### Breaking
+
+- **Zig 0.17.1** is required (`minimum_zig_version`), up from 0.16.0. A project on Zig 0.16 stays on
+  v0.5.0.
+- `raft.Config` has the fields `snapshot_entries_min` and `snapshot_trailing`, and `raft.Restore` has
+  `snapshot`: `.zero` for a node that never had one.
+- `raft.Input` and `raft.Effect` have more members, and so have the error sets `InitError`,
+  `ReceiveError`, `StepError` and `Driver.Fault`. A `switch` that names all of them needs the new ones.
+- `Driver.init` fails with `Driver.InitError`. It gives the state machine the snapshot of the store, and
+  only the entries after it. It allocates `message_limits.snapshot_bytes_max` more bytes.
+- `Driver.propose` returns where the proposal stands in the log (`Driver.Proposed`: index and term)
+  instead of nothing, so that a caller can tell later whether it was committed or lost.
+- `StateMachine.SnapshotError` has `SnapshotLater`.
+- `log.Log.term_at` can fail with `LogCompacted`. `raft.election.majority` and `quorum_reached` are gone:
+  see `raft/membership.zig`.
+
+### Added
+
+- `synod.host.Host` runs a node in a task of its own for all tasks of a program: `append` a record,
+  `wait` until a majority has it, `read_barrier` before a read. What is appended while the disk is
+  busy goes down together (`docs/adr/0012-host.md`). There are three kinds of applications:
+  - one that does what the log says,
+  - one that does something first and appends what it has changed then, as a database has to
+    (`Options.ahead`, `docs/adr/0013-ahead-and-files.md`),
+  - one that keeps its data on a disk itself and starts again from there
+    (`Application.Keep`, `docs/adr/0014-application-with-a-disk.md`).
+- `synod_strata.DiskLog` keeps votes, log and snapshot on a disk, in the write-ahead log of
+  [strata](https://github.com/yusa-imit/strata) v0.7.0. It is a module of its own: a program that uses it
+  adds the import of strata (`docs/adr/0010-strata-disk-log.md`), and `synod` still depends on nothing.
+- `synod.tcp.Transport` sends messages to other machines over TCP. `send` never waits, a connection
+  that has ended or fallen silent is made again, and bytes that are no messages end their connection
+  and nothing else. `synod.wire` turns a message into bytes and back, with a version and a checksum
+  (`docs/adr/0011-messages-on-a-wire.md`).
+- Snapshots and a log that lets go of its past. A node that has fallen behind the log gets the
+  snapshot. A state machine may take its time with one (`SnapshotLater`, `Driver.snapshot_finish`,
+  `snapshot_abandon`), and those of a host are files, as long as they need to be, that go over a
+  connection of their own (`interfaces.FileTransport`).
+- Changes of the members by joint consensus: `Driver.conf_change`, and `Host.members_want`, which says of
+  which nodes the cluster should consist, and whoever leads sees to it. A new node becomes a voter when
+  it has caught up, and no step is made that a majority could not commit
+  (`docs/adr/0009-phase4-node-contract.md`).
+- `synod.group` is what a replicated server does about the servers of its group: their list as a part
+  of the data, with their addresses, and how one comes or goes
+  (`docs/adr/0015-servers-of-a-group.md`).
+- `Driver.read_index` for reads that see every write that was acknowledged before. It asks the quorum at
+  once and takes one round trip.
+- `Host.leadership`, `leadership_wait`, `peers_progress`, `append_in` for a node that has led since a
+  given term, `begin` for the log of a cluster whose first member has data already, and
+  `Driver.resign`.
+- `examples/journal.zig`, a journal on three machines, and `zig build test-kill`, which kills the
+  leader of three processes 100 times while clients write.
+- The simulator takes and installs snapshots, changes the members, reads by ReadIndex, and can end a run
+  by mending everything and asking for a leader and for members that hold its whole log
+  (`Simulation.settle`). `zig build sim` uses all CPUs, reports the lowest failing seed, and
+  sweeps with the settings of zoltraak with `-Dlike=zoltraak`.
 
 ### Changed
 
 - A commit costs no `sync` of its own. The driver used to sync the store whenever the commit index
-  moved, so every write waited for the disk twice on each node. The index is durable with the
-  next sync now; a node that loses it in a crash learns it again.
-- `Driver.propose` returns where the proposal stands in the log (`Driver.Proposed`: index and term)
-  instead of nothing, so that a caller can tell later whether it was committed or lost.
-- Migrated to Zig 0.17.1: `minimum_zig_version` is now `0.17.1`, so 0.16 toolchains no longer
-  build synod. No declaration, wire or on-disk format changed, and seeded simulator runs replay
-  exactly as on 0.16.0.
-- The seed sweep (`zig build sim`, in CI and every night) takes and installs snapshots, in nine
-  ways, for seven of eight seeds. It ran with compaction off, so a node that did not restore its
-  snapshot passed. It uses all CPUs (`-Djobs=N`), reports the lowest failing seed whatever their
-  number, and fails if no seed has reached one of the paths it counts.
+  moved, so every write waited for the disk twice on each node.
 
-### Added
+### Fixed
 
-- `synod.group` is what a replicated server does about the servers of its group: their list as a part
-  of the data, with their addresses, and how one comes or goes
-  (`docs/adr/0015-servers-of-a-group.md`).
-- `host.Application.Keep` is for an application that keeps its data on a disk itself, as silica does.
-  A snapshot of it is a few bytes, a node starts again from what the application has, and all of the
-  data is only written for a node that has fallen behind the log
-  (`docs/adr/0014-application-with-a-disk.md`). `apply` and `restore` of every application get the
-  position of the last record as one more argument.
-- `Host.append_in` takes a record only if this node has led since a given term.
-- `Host.begin` begins the log of a new cluster with the data that its first member has already.
-- `zig build sim -Dlike=zoltraak` sweeps with the settings with which zoltraak runs synod: its
-  timeouts, windows and parts of the log, long entries and short ones. CI and the nightly run do.
-- `Options.ahead` of the host is for an application that does something first and appends what it has
-  changed then, as a database has to: `admission`, `append_now`, `position_now`. If a later leader
-  does not have it, the host starts the application again from the last snapshot and the log
-  (`docs/adr/0013-ahead-and-files.md`). A leader whose application did something and could not
-  append it resigns (`Driver.resign`, `Host.append_failed`).
-- `Host.members_want` says of which nodes the cluster should consist, and whoever leads sees to it: a
-  new node becomes a voter when it has caught up, one that is not wanted goes, and no step is made
-  that a majority could not commit. `Host.members_now` says how far that is
-  (`docs/adr/0013-ahead-and-files.md`).
-- `Host.leadership` says who leads, `leadership_wait` waits until that changes, and `peers_progress`
-  says how far the other nodes are.
-- Snapshots of an application are files, as long as they need to be. One is written while the node
-  goes on, and sent to a node that is behind over a connection of its own
-  (`interfaces.FileTransport`, `tcp.Transport.file_send`). If the application says
-  `error.Abandoned` while it writes one, the node goes on and asks for another.
-- A state machine may take its time with a snapshot: it answers `SnapshotLater`, writes the state
-  while the node goes on, and hands it over with `Driver.snapshot_finish`, or says with
-  `snapshot_abandon` that nothing came of it. The simulator does so for three of seven seeds.
-- `synod.host.Host` runs a node in a task of its own for all tasks of a program: `append` a record,
-  `wait` until a majority has it, `read_barrier` before a read. What is appended while the disk is
-  busy goes down together (`docs/adr/0012-host.md`).
-- `examples/journal.zig`, a journal on three machines, and `zig build test-kill`, which kills the
-  leader of three processes 100 times while clients write. CI runs it for every change.
-- `synod.tcp.Transport` sends messages to other machines over TCP. `send` never waits, a connection
-  that has ended or fallen silent is made again, and bytes that are no messages end their connection
-  and nothing else (`docs/adr/0011-messages-on-a-wire.md`).
-- `synod.wire` turns a message into bytes and back, with a version and a checksum
-  (`docs/adr/0011-messages-on-a-wire.md`). Whatever the bytes are, `decode` returns a message or an
-  error and reads nothing outside them.
-- `synod_strata.DiskLog` keeps votes, log and snapshot on a disk, in the write-ahead log of
-  strata. It is a module of its own: a program that uses it adds the import of strata
-  (`docs/adr/0010-strata-disk-log.md`), and `synod` still depends on nothing.
-- `Driver.conf_change` changes the voters and learners of the cluster (leader only).
-- The simulator changes the members of the cluster (`sim.Options.reconfigure`), reads by ReadIndex
-  (`Workload.Reads.index`, `Plant.stale_read`), and can end a run by mending everything and asking
-  for a leader and for members that hold its whole log (`Simulation.settle`; `NoLeader`,
-  `MemberBehind`). A leader that stays in office alone is `LeaderWithoutQuorum`. The seed sweep does
-  all three, and `Stats` gains `changes`.
-- `sim.Options.compact` turns snapshots on in a simulation.
-- Joint consensus in the node (plan 005 item 8): `Input.conf_change` makes a leader append
-  `enter_joint(current, target)`; a configuration takes effect when its entry is appended and
-  is rolled back on truncation; once `enter_joint` commits the leader appends `leave_joint`
-  (deferred to the next commit move or tick when the log is full); a leader that is not a
-  voter of the settled configuration steps down. Elections, pre-votes and the commit rule use
-  both voter sets; learners replicate but never vote; a node that is not a voter never grants
-  a vote. Leader progress follows the configuration (survivors keep theirs, removed peers
-  lose their slots). Breaking: `Node.InitError` and `ReceiveError` gain
-  `membership.ConfDecodeError` members (an exhaustive `switch` must handle them) and
-  `Status` gains `configuration_index`. `docs/adr/0009-phase4-node-contract.md` has the
-  contract.
-- `raft/membership.zig` (plan 005 item 7): the `ConfChange` entry codec (`SYCC` magic, version,
-  crc32; `encode`, `decode`, typed `ConfDecodeError`), `enter_joint`/`leave_joint` builders and
-  the joint-aware `quorum_reached`/`quorum_index`. The election and commit paths now share its
-  `majority`/`quorum_reached`; `election.majority` and `election.quorum_reached` are removed.
-- `log.Log` base index (plan 005 item 2): `Base`, `reset`, `compact`, `last_term`, `entry_at`,
-  `range`; `term_at` returns `error.LogCompacted` below the base; `validate` checks the first
-  entry sits at `base + 1` (new `InvariantBaseMalformed`). The node still runs with a zero base.
-- Node compaction policy (plan 005 item 3): `Config.snapshot_entries_min`/`snapshot_trailing`,
-  `Effect.snapshot_due` (snapshot phase 5, always last), `Input.snapshot_saved`,
-  `Status.snapshot_index`, `StepError.SnapshotUnexpected`,
-  `InvariantError.InvariantBaseBeyondApplied`; the node emits a due and compacts the log and
-  entry-byte arena on confirmation. The declarations moved to `raft/contract.zig` (re-exported
-  unchanged); commit, follower and leader paths use the log base. A save step now emits
-  nothing (ADR-009); a due owed then is emitted by the next step. A follower request
-  ending at a compacted base is checked against the base term.
-- Driver snapshot path (plan 005 item 4): on `snapshot_due` the driver snapshots the state
-  machine into a buffer sized at `init` (`snapshot_bytes_max`), saves, syncs and confirms;
-  one over the buffer is `Fault.SnapshotTooLarge` (fail-stop). `Driver.init` restores the state
-  machine from the store's snapshot and replays only the tail above it; `Restore.snapshot`
-  carries the base (breaking: add `.snapshot = .zero` to existing `Restore` literals),
-  `Driver.InitError` gains the restore and `load_snapshot` errors, `init_bytes_max` grows by
-  `snapshot_bytes_max`. `snapshot_entries_min == 0` turns compaction off for harnesses whose
-  state machine cannot snapshot yet (the simulator, until item 6).
-- InstallSnapshot (plan 005 item 5): a peer whose `next <= base` enters progress `snapshot` and
-  gets one `Effect.send_snapshot` per round timeout, then probes from `match + 1`; a follower
-  acks a snapshot at or below `commit` without installing, else emits `save_snapshot`,
-  `restore` (apply phase, before any `apply`) and the reply. `Effect` gains `save_snapshot`,
-  `send_snapshot` (the driver reads the stored record) and `restore`; `Driver.Fault` gains the
-  `LogStore.ReadError` and `StateMachine.RestoreError` sets. On a term bump the follower saves
-  term, vote and the old commit before `save_snapshot`, so a crash between them restarts.
-- Simulator snapshots (plan 005 item 6): the KV `"SKV1"` snapshot/restore replaces the
-  `StateMachineFailed` stubs; `CrashStore` journals `save_snapshot` (unsynced lost, torn caught
-  by crc32); `Network` slots carry snapshot bytes; the checker compares state digests at equal
-  applied indexes, accepts `installed(node, index)` jumps and windowed (compacted) logs
-  (`Checker.Options.chosen_entries_max`); `Plant.restore_drops_key`; `Stats.snapshots` and
-  `Stats.installs`. The simulator now runs with compaction on, and the workload test is back to
-  `log_entries_max = 64`.
-  A leader that commits and compacts in one event is verified from its previous window.
+- A leader that was cut off from the others went on leading, and took proposals that it could never
+  commit, until it heard from them again. It steps down when no quorum has answered it for an
+  election timeout (thesis §6.2).
+- A cluster whose log had run full stopped for good: a new leader found no slot for the first
+  entry of its term, without which it commits nothing. Proposals leave an eighth of the slots free
+  now (`ProposeLogFull` comes that much earlier), and that entry is tried again on every tick.
+- A follower with room for some of a batch, but not for all of it, took nothing. It takes and
+  acknowledges what fits, and one without any room still takes its commit index.
+- A leader whose messages took longer than a heartbeat to come back never got further than its
+  election, and committed nothing: it threw away the answers to all but its last question.
+- A leader took one round trip for every entry that a follower's log was shorter than its own, only
+  to find out where to go on: seconds or minutes for one that had been away. A follower says now
+  where its log ends (`Conflict`), and the leader goes there at once.
+- A peer whose window was full heard nothing from its leader meanwhile and could call an election. It
+  gets heartbeats now.
+
+### Known issues
+
+- Nothing on the wire is encrypted, and nobody has to say who they are. Keep the nodes in a network of
+  their own.
+- There are no lease reads. `membership` (SWIM), `detector`, `clock` and the adapter on sirocco are stubs.
 
 ## [0.5.0] - 2026-10-27
 
