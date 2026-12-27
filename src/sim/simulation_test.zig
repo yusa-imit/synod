@@ -486,3 +486,26 @@ test "simulation: Options presets keep the id unset and the node count in range"
     try testing.expect(odd.network.loss_percent > 0);
     try testing.expectEqual(@as(u64, 5), odd.seed);
 }
+
+// ---- Slow networks --------------------------------------------------------------------------
+
+test "simulation: a cluster goes on whose messages take longer than a heartbeat" {
+    for (1..6) |seed| {
+        var options = fx.sim_quiet(seed, 3);
+        // Heartbeats are 30 ms apart, and a new election starts after 100 ms of silence.
+        options.network.delay_ms_min = 18;
+        options.network.delay_ms_max = 24;
+        var simulation: Simulation = undefined;
+        try simulation.init(io, gpa, &options);
+        defer simulation.deinit(io, gpa);
+
+        try simulation.run_until(io, 5_000);
+        const index = try fx.propose_to_leader(io, &simulation, &.{ 0, 1, 2 }, "cmd");
+        try simulation.run_until(io, 6_000);
+        for (0..3) |slot| {
+            const status = simulation.status(@intCast(slot)).?;
+            try testing.expect(@backingInt(status.applied_index) >= index);
+        }
+        try testing.expect(simulation.stats().leader_terms <= 5);
+    }
+}

@@ -668,7 +668,7 @@ test "leader: a lone voter leads for good" {
     try testing.expectEqual(node_module.Role.leader, rig.node.status().role);
 }
 
-test "leader: an unanswered round times out and the next heartbeat resends from match plus one" {
+test "leader: an unanswered probe is repeated on every heartbeat, without its entries" {
     var rig: Rig = undefined;
     try rig.init_fixed(testing.allocator, config, &fresh, low);
     defer rig.deinit(testing.allocator);
@@ -677,10 +677,9 @@ test "leader: an unanswered round times out and the next heartbeat resends from 
     var buffer: [4]AppendRequest = undefined;
     var rounds: [4]u64 = undefined; // One round id per heartbeat: ticks 0, 3, 6 and 9.
     rounds[0] = (try request_to(try appends(won, &buffer), 2)).round;
-    const want = [_]Entry{fixtures.entry(1, 1, "")};
     for (1..config.election_ticks) |t| {
         const requests = try appends(try tick(&rig), &buffer);
-        if (t % config.heartbeat_ticks != 0) { // A probe round is still live: silent.
+        if (t % config.heartbeat_ticks != 0) {
             try testing.expectEqual(@as(usize, 0), requests.len);
             continue;
         }
@@ -690,7 +689,7 @@ test "leader: an unanswered round times out and the next heartbeat resends from 
             .term = 1,
             .prev = 0,
             .prev_term = 0,
-            .entries = &want,
+            .entries = &.{},
         });
         rounds[t / config.heartbeat_ticks] = (try request_to(requests, 2)).round;
         for (try peers(&rig, 2)) |slot| {
@@ -699,7 +698,7 @@ test "leader: an unanswered round times out and the next heartbeat resends from 
             try testing.expectEqual(progress_module.State.probe, slot.state);
         }
     }
-    for (rounds, 0..) |round, i| { // Every resend is a fresh round: a late reply matches none.
+    for (rounds, 0..) |round, i| { // Every repetition is a round of its own.
         for (rounds[i + 1 ..]) |other| try testing.expect(round != other);
     }
 }
@@ -942,29 +941,21 @@ test "leader: election, proposals and ticks allocate nothing after init" {
 
 // ---- seeded models --------------------------------------------------------------------------
 
-const ProbeRef = struct { last_tick: u32 = 0, resends: u32 = 0 };
-
-/// Reference for peers that never answer: a probing peer's `next` stays `match + 1 = 1`, so every
-/// send is the log prefix from index 1 (capped). A probe round lives `heartbeat_ticks` ticks
-/// from its send; both peers share one schedule, and a step sends to both exactly when that
-/// round is dead (and, on a tick, only on a heartbeat tick). The leader steps down after
-/// `election_ticks`, which ends the model.
-fn check_probe_sends(rig: *Rig, effects: Effects, ref: *ProbeRef, now: u32, beat: bool) !void {
+/// Reference for peers that never answer: a probing peer is asked about index 0 again on every
+/// heartbeat tick, without entries, and hears of nothing else, however many entries come. The
+/// leader steps down after `election_ticks`, which ends the model.
+fn check_probe_sends(effects: Effects, beat: bool) !void {
     var buffer: [4]AppendRequest = undefined;
     const requests = try appends(effects, &buffer);
-    const round_dead = now - ref.last_tick >= config.heartbeat_ticks;
-    if (!(round_dead and beat)) return testing.expectEqual(@as(usize, 0), requests.len);
+    if (!beat) return testing.expectEqual(@as(usize, 0), requests.len);
 
-    const log = rig.node.entries();
     try expect_targets(requests, &.{ 2, 3 });
     for (requests) |request| {
         try testing.expectEqual(idx(0), request.prev_log_index);
         try testing.expectEqual(term(0), request.prev_log_term);
         try testing.expectEqual(idx(0), request.leader_commit);
-        try fixtures.expect_entries_equal(log[0..@min(log.len, batch_max)], request.entries);
+        try testing.expectEqual(@as(usize, 0), request.entries.len);
     }
-    ref.last_tick = now;
-    ref.resends += 1;
 }
 
 fn run_probe_model(seed: u64) !void {
@@ -974,8 +965,8 @@ fn run_probe_model(seed: u64) !void {
     _ = try elect(&rig, 3);
     var prng = std.Random.DefaultPrng.init(seed);
     const random = prng.random();
-    var ref: ProbeRef = .{};
     var now: u32 = 0;
+    var beats: u32 = 0;
     for (0..120) |_| {
         if (random.boolean()) {
             now += 1;
@@ -985,15 +976,16 @@ fn run_probe_model(seed: u64) !void {
                 break;
             }
             const beat = now % config.heartbeat_ticks == 0;
-            try check_probe_sends(&rig, try tick(&rig), &ref, now, beat);
+            try check_probe_sends(try tick(&rig), beat);
+            beats += @intFromBool(beat);
         } else if (propose(&rig, "x")) |effects| {
-            try check_probe_sends(&rig, effects, &ref, now, true);
+            try check_probe_sends(effects, false);
         } else |err| try testing.expectEqual(error.ProposeLogFull, err);
     }
-    try testing.expect(ref.resends >= 2); // Rounds really time out and restart.
+    try testing.expect(beats >= 2);
 }
 
-test "leader model: probing peers always resend the log prefix from index 1, rounds apart" {
+test "leader model: probing peers are asked the same on every heartbeat" {
     for ([_]u64{ 1, 2, 3, 0xdead, 0xbeef_cafe }) |seed| {
         run_probe_model(seed) catch |err| {
             std.log.err("probe model failed at seed {d}", .{seed});
@@ -1005,14 +997,13 @@ test "leader model: probing peers always resend the log prefix from index 1, rou
 /// Reference next-index and window for node 2 in `.replicate`, no responses, no timeout yet.
 const Reference = struct { next: u64 = 2, inflight: u32 = 0 };
 
-/// Node 3 never answers and stays probing: it is re-probed with the log prefix from index 1 on
-/// every heartbeat tick (its round lives `heartbeat_ticks`) and is silent on proposals.
-fn check_probe_three(rig: *Rig, requests: []const AppendRequest) !void {
+/// Node 3 never answers and stays probing: it is asked about index 0 again on every heartbeat tick
+/// and gets nothing on proposals.
+fn check_probe_three(requests: []const AppendRequest) !void {
     const request = try request_to(requests, 3);
-    const log = rig.node.entries();
     try testing.expectEqual(idx(0), request.prev_log_index);
     try testing.expectEqual(term(0), request.prev_log_term);
-    try fixtures.expect_entries_equal(log[0..@min(log.len, batch_max)], request.entries);
+    try testing.expectEqual(@as(usize, 0), request.entries.len);
 }
 
 fn check_replicate_sends(
@@ -1022,7 +1013,7 @@ fn check_replicate_sends(
     expect_send: bool,
     beat: bool,
 ) !void {
-    if (beat) try check_probe_three(rig, requests);
+    if (beat) try check_probe_three(requests);
     // On a heartbeat a full window gets an empty request, which takes no place in it.
     const contact = beat and !expect_send;
     const want_len: usize = @as(usize, @intFromBool(expect_send or contact)) + @intFromBool(beat);

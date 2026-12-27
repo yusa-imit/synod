@@ -226,7 +226,9 @@ pub const Options = struct {
     /// workload on: 3 clients over 4 keys, half of the commands puts, one every 1..40 ms.
     pub fn sweep(seed: u64) Options {
         var options = quiet(seed, if (seed % 2 == 0) 3 else 5);
-        options.network.delay_ms_max = 15;
+        // Every fourth pair of seeds has a slow network: the way there and back takes longer than a
+        // heartbeat (30 ms), so answers come when the leader has asked again already.
+        options.network.delay_ms_max = if (seed / 2 % 4 == 3) 40 else 15;
         options.network.loss_percent = 5;
         options.network.duplicate_percent = 5;
         options.workload = .{

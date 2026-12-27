@@ -233,6 +233,12 @@ first, so a read takes one round trip, two at most, and a lost round is made up 
 heartbeat. A heartbeat goes to every peer too, in that same form when its window is full or it is
 being sent a snapshot: it would call an election otherwise.
 
+**Late answers.** A probe never expires. While it is unanswered, the rounds without a place in the
+window ask at the probe's `prev` instead of at `match`, and the answer to any of them is one to the
+probe (`leader.live_record`). A probe used to expire after `heartbeat_ticks`, so where the way there
+and back took longer than a heartbeat every answer came too late, and the leader asked for ever. A
+pipelining peer's rounds still expire after `election_ticks`; it is probed then.
+
 **A leader without a quorum (thesis §6.2).** A leader that has not heard from a joint-aware quorum
 for `election_ticks` steps down at its term (`leader.is_cut_off`, on every tick; a new peer counts
 as heard when it is added). Before, a leader that was cut off took writes that it could never

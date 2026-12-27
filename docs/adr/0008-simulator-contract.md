@@ -341,7 +341,8 @@ try simulation.check(.election_safety); // and the other four, and .linearizabil
 **CLI** (item 7). `zig build sim [-Dseeds=N] [-Dseed=S] [-Dseed-first=F] [-Dplant=NAME]`;
 `build.zig` turns the options into argv (`--seeds`, `--seed`, `--seed-first`, `--plant`; no
 rebuild per seed) for `tools/sim_cli.zig`, built `ReleaseSafe`. It runs `run_seed` over
-`Options.sweep(s)` for `s` in `[F, F + N)` (defaults `N = 1000`, `F = 0`), 10 000 ms each;
+`Options.sweep(s)` for `s` in `[F, F + N)` (defaults `N = 1000`, `F = 0`), 10 000 ms each; the
+network of every fourth pair of seeds is slower than a heartbeat there and back;
 `-Dseed=S` runs only `S`; `-Dplant` sets `Options.plant`. First failure: prints `sim: FAIL
 seed=S event=E violation=Name plant=P`, exits 1. Success: `sim: PASS seeds=N first=F
 events=T`, exits 0. Bad arguments exit 2. CI runs `-Dseeds=1000`; the nightly

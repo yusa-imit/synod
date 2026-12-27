@@ -8,11 +8,16 @@
 //! in the sending peer's slot of `Rounds.records`. A slot's live records are exactly the first
 //! `Progress.inflight_count` entries of its `inflight_max` records, oldest first, so the window
 //! and the records cannot drift apart. A round times out when it has been unanswered for
-//! `election_ticks` leader ticks (`heartbeat_ticks` for a probing peer, whose one lost round
-//! would otherwise gate every heartbeat): the oldest live record of the slot decides, and
+//! `election_ticks` leader ticks: the oldest live record of the slot decides, and
 //! `Progress.on_timeout` then discards the whole window, so the next heartbeat (or proposal)
 //! resends from `match + 1` under a fresh round id and a late response to the dead round matches
 //! no record.
+//!
+//! A probe never times out. While it is unanswered, all that goes to the peer asks the same again,
+//! at the same `prev` but without entries (`send_contact`), and the answer to any of these rounds
+//! is one to the probe, however late it comes. If only the answer to the last of them counted, none
+//! ever would where the way there and back, with a batch of entries to store, takes longer than a
+//! heartbeat, and the leader would ask for ever.
 //!
 //! Responses (2B-i-b, `step_response`): an `append_entries_response` at our term from a peer
 //! with a slot is matched to a live record of that slot by its echoed round id; anything else
@@ -31,7 +36,7 @@
 //! Contact: a peer whose window is full, or that is being sent a snapshot, gets no round, yet it
 //! has to hear from its leader or it would call an election, and the leader has to hear from it.
 //! So on a heartbeat it gets an empty `append_entries` with a round id that leaves no record
-//! (`send_contact`). Its answer is nothing but a sign of life.
+//! (`send_contact`). Its answer is nothing but a sign of life, or one to the probe in flight.
 //!
 //! Quorum (thesis §6.2): `Rounds.heard` has the leader tick at which each peer last answered at
 //! our term, whatever it answered. A leader that has not heard from a quorum for `election_ticks`
@@ -243,10 +248,9 @@ pub fn step_response(node: *Node, reply: *const AppendResponse) void {
     const slot = slot_of(node, peer) orelse return;
     // A response at our term proves the peer still follows us, whatever its outcome; a round
     // never issued is peer data gone wrong and proves nothing (ReadIndex, `read.zig`).
-    if (reply.round < node.rounds.id_next) {
-        node.rounds.heard[slot] = node.rounds.ticks;
-        read_module.ack(node, slot, reply.round);
-    }
+    if (reply.round >= node.rounds.id_next) return;
+    node.rounds.heard[slot] = node.rounds.ticks;
+    read_module.ack(node, slot, reply.round);
     const p = &node.progress[slot];
     if (p.state == .snapshot) return; // The one round in flight is an install, not an append.
     const at = live_record(node, slot, reply.round) orelse return;
@@ -330,13 +334,19 @@ pub fn slot_of(node: *const Node, peer: NodeId) ?u32 {
     return null;
 }
 
-/// The position among `slot`'s live records (oldest first) of the one with id `round`.
+/// The position among `slot`'s live records (oldest first) of the one with id `round`. For a peer
+/// that is probed this is the probe also if the round came later, because it asked the same.
+/// Precondition: `round` was issued.
 fn live_record(node: *const Node, slot: u32, round: u64) ?u32 {
+    assert(round < node.rounds.id_next);
     assert(slot < node.progress_len);
     const live = node.progress[slot].inflight_count;
     assert(live <= node.config.inflight_max);
 
     const base = records_base(node, slot);
+    if (node.progress[slot].state == .probe) {
+        return if (live == 1 and round >= node.rounds.records[base].id) 0 else null;
+    }
     for (node.rounds.records[base..][0..live], 0..) |record, at| {
         if (record.id == round) return @intCast(at);
     }
@@ -375,12 +385,24 @@ fn heartbeat(node: *Node) void {
     read_module.on_sweep(node); // The answers confirm every read that waits.
     for (0..node.progress_len) |at| {
         const slot: u32 = @intCast(at);
-        if (node.progress[slot].can_send()) {
+        const p = &node.progress[slot];
+        // If the log does not go back to where the peer is probed any more, it needs a snapshot.
+        const probed = probed_at(node, slot);
+        if (probed != null and probed.?.order(node.log.base.index) == .lt) p.on_timeout();
+        if (p.can_send()) {
             send_slot(node, slot, peer_of(node, slot));
         } else if (node.rounds.records[records_base(node, slot)].sent_tick != node.rounds.ticks) {
             send_contact(node, slot);
         }
     }
+}
+
+/// The `prev` of the probe that `slot` has not answered yet, or null if there is none.
+fn probed_at(node: *const Node, slot: u32) ?Index {
+    const p = &node.progress[slot];
+    if (p.state != .probe or p.inflight_count == 0) return null;
+    assert(p.inflight_count == 1);
+    return node.rounds.records[records_base(node, slot)].prev;
 }
 
 /// Returns the first violated leader invariant: progress held off the leader or not one slot
@@ -479,13 +501,14 @@ pub fn contact_all(node: *Node) void {
     for (0..node.progress_len) |slot| send_contact(node, @intCast(slot));
 }
 
-/// Sends the peer of `slot` an empty `append_entries` whose round has no record. It claims no more
-/// than the peer is known to hold, or the entry at our log base if that is not in our log any more.
+/// Sends the peer of `slot` an empty `append_entries` whose round has no record. It repeats the
+/// probe in flight if there is one. Else it claims no more than the peer is known to hold. In both
+/// cases it is the entry at our log base if the other one is not in our log any more.
 fn send_contact(node: *Node, slot: u32) void {
     assert(slot < node.progress_len);
     const base = node.log.base;
-    const match = node.progress[slot].match;
-    const prev = if (match.order(base.index) == .gt) match else base.index;
+    const claim = probed_at(node, slot) orelse node.progress[slot].match;
+    const prev = if (claim.order(base.index) == .gt) claim else base.index;
     const prev_term = node.log.term_at(prev) catch |err| switch (err) {
         error.LogCompacted => unreachable, // `prev >= base.index`.
     };
@@ -502,20 +525,15 @@ fn send_contact(node: *Node, slot: u32) void {
     } } });
 }
 
-/// Times out `slot`'s window when its oldest live round is old enough: `election_ticks`, or
-/// `heartbeat_ticks` while probing (a lost probe must not silence the peer for a whole timeout).
+/// Times out `slot`'s window when its oldest live round is `election_ticks` old. A probe stays.
 fn round_expire(node: *Node, slot: u32) void {
     assert(slot < node.progress_len);
     const p = &node.progress[slot];
-    if (p.inflight_count == 0) return;
+    if (p.inflight_count == 0 or p.state == .probe) return;
 
     const oldest = node.rounds.records[records_base(node, slot)];
     assert(oldest.sent_tick <= node.rounds.ticks);
-    const age_max = switch (p.state) {
-        .probe => node.config.heartbeat_ticks,
-        .replicate, .snapshot => node.config.election_ticks,
-    };
-    if (node.rounds.ticks - oldest.sent_tick < age_max) return;
+    if (node.rounds.ticks - oldest.sent_tick < node.config.election_ticks) return;
 
     const was_snapshot = p.state == .snapshot;
     p.on_timeout();
