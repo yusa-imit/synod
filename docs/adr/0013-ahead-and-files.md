@@ -3,7 +3,7 @@
 ## Status
 
 Accepted. Amends ADR-012: `Application` holds its state instead of writing it, and snapshots are
-files.
+files. ADR-014 is about applications that have their state on a disk themselves.
 
 ## Context
 
