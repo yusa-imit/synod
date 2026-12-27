@@ -68,7 +68,8 @@ All notable changes to this project are documented in this file. Format follows
   says how far the other nodes are.
 - Snapshots of an application are files, as long as they need to be. One is written while the node
   goes on, and sent to a node that is behind over a connection of its own
-  (`interfaces.FileTransport`, `tcp.Transport.file_send`).
+  (`interfaces.FileTransport`, `tcp.Transport.file_send`). If the application says
+  `error.Abandoned` while it writes one, the node goes on and asks for another.
 - A state machine may take its time with a snapshot: it answers `SnapshotLater`, writes the state
   while the node goes on, and hands it over with `Driver.snapshot_finish`, or says with
   `snapshot_abandon` that nothing came of it. The simulator does so for three of seven seeds.
