@@ -793,6 +793,9 @@ test "host: stops while a snapshot is written and one is sent" {
     try running.await(io);
 }
 
+/// Of a cluster that changes its members.
+const members_max = 5;
+
 /// A node that runs in tasks of its own and speaks TCP.
 const Member = struct {
     id: u64,
@@ -814,11 +817,14 @@ const Member = struct {
         member.server = try address.listen(io, .{});
         var options = options_of(id);
         options.ahead = ahead;
+        options.raft.voters_max = members_max;
+        // An entry has to hold a change of all of them.
+        options.raft.message_limits.entry_bytes_max = 128;
         try member.transport.init(io, gpa, &.{
             .cluster = 7,
             .self = node_of(id),
             .limits = options.raft.message_limits,
-            .peers_max = nodes_count - 1,
+            .peers_max = members_max - 1,
             .retry_ms_min = 5,
             .retry_ms_max = 20,
             .ping_ms = 100,
@@ -871,7 +877,7 @@ const Writer = struct {
     const run_ms = 1_500;
     const count_max = 8;
 
-    members: *[nodes_count]Member,
+    members: []Member,
     number_next: *std.atomic.Value(u64),
     until_ms: u64,
     /// Records that a host said a majority has, and those of which it said that nobody does.
@@ -894,7 +900,7 @@ const Writer = struct {
                 numbers[count] = writer.number_next.fetchAdd(1, .monotonic);
                 positions[count] = writer.append(member, random, numbers[count]) catch |err| {
                     if (err != error.NotLeader) return err;
-                    at = (at + 1) % nodes_count;
+                    at = (at + 1) % writer.members.len;
                     break;
                 };
             }
@@ -969,6 +975,81 @@ test "host: many tasks do things and append them, while nodes lose the others" {
     try writers_run(true);
 }
 
+test "host: a cluster takes members in and lets others go, while many tasks write" {
+    try changes_run(false);
+}
+
+test "host: the same with an application that is ahead" {
+    try changes_run(true);
+}
+
+/// Three nodes become five, and then three of them again, without the one that led.
+fn changes_run(ahead: bool) !void {
+    var members: [members_max]Member = undefined;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (&members, 1..) |*member, id| try member.init(&tmp, id, ahead);
+    defer for (&members) |*member| member.deinit();
+    for (&members) |*member| try member.start(&members);
+
+    var number_next: std.atomic.Value(u64) = .init(1);
+    var writers: [Writer.count_max]Writer = undefined;
+    var tasks: [writers.len]std.Io.Future(anyerror!void) = undefined;
+    for (&writers, &tasks, 0..) |*writer, *task, seed| {
+        writer.* = .{
+            .members = &members,
+            .number_next = &number_next,
+            .until_ms = socket.now_ms(io) + Writer.run_ms,
+        };
+        task.* = try io.concurrent(writer_run, .{ writer, seed });
+    }
+    defer for (&writers) |*writer| {
+        writer.done.deinit(gpa);
+        writer.lost.deinit(gpa);
+    };
+    try socket.timeout_of(200).sleep(io);
+    try members_change(&members, &.{ node_of(1), node_of(2), node_of(3), node_of(4) });
+    try members_change(&members, &.{
+        node_of(1), node_of(2), node_of(3), node_of(4), node_of(5),
+    });
+    const first: usize = for (&members, 0..) |*member, at| {
+        if (member.host.status_now().ready) break @max(at, 1) - 1;
+    } else 1;
+    // Whoever led is among the ones that go, unless another one has taken over meanwhile.
+    var left: [3]NodeId = undefined;
+    for (&left, 0..) |*id, step| id.* = node_of((first + 2 + step) % members_max + 1);
+    std.mem.sort(NodeId, &left, {}, is_before);
+    try members_change(&members, &left);
+    for (&tasks) |*task| try task.await(io);
+
+    var last: [left.len]*Member = undefined;
+    for (&last, left) |*member, id| member.* = &members[@intCast(@backingInt(id) - 1)];
+    try members_even(&last);
+    for (&members) |*member| try member.stop();
+    try writers_check(&writers, &last);
+}
+
+fn is_before(_: void, a: NodeId, b: NodeId) bool {
+    return @backingInt(a) < @backingInt(b);
+}
+
+/// Returns when all of `wanted` know that they are the cluster.
+fn members_change(members: []Member, wanted: []const NodeId) !void {
+    for (members) |*member| member.host.members_want(wanted);
+    const start_ms = socket.now_ms(io);
+    while (socket.now_ms(io) - start_ms < 20_000) {
+        try socket.timeout_of(5).sleep(io);
+        for (wanted) |id| {
+            var buffer: host_module.MembersBuffer = undefined;
+            const now = members[@intCast(@backingInt(id) - 1)].host.members_now(&buffer);
+            if (!now.is_settled) break;
+            if (!std.mem.eql(NodeId, wanted, now.configuration.voters)) break;
+            try testing.expectEqual(0, now.configuration.learners.len);
+        } else return;
+    }
+    return error.TestMembersNotChanged;
+}
+
 fn writers_run(ahead: bool) !void {
     var members: [nodes_count]Member = undefined;
     var tmp = testing.tmpDir(.{});
@@ -1005,12 +1086,13 @@ fn writers_run(ahead: bool) !void {
         writer.done.deinit(gpa);
         writer.lost.deinit(gpa);
     };
-    try members_even(&members);
+    const all = [_]*Member{ &members[0], &members[1], &members[2] };
+    try members_even(&all);
     for (&members) |*member| {
         try member.stop();
         try testing.expectError(error.HostStopped, member.host.append_now("12345678"));
     }
-    try writers_check(&writers, &members);
+    try writers_check(&writers, &all);
 }
 
 fn writer_run(writer: *Writer, seed: u64) anyerror!void {
@@ -1018,31 +1100,31 @@ fn writer_run(writer: *Writer, seed: u64) anyerror!void {
 }
 
 /// Waits until every node has applied the whole log of the leader.
-fn members_even(members: *[nodes_count]Member) !void {
+fn members_even(members: []const *Member) !void {
     const start_ms = socket.now_ms(io);
     while (socket.now_ms(io) - start_ms < 20_000) {
         try socket.timeout_of(5).sleep(io);
         var last: types.Index = .zero;
-        for (members) |*member| {
+        for (members) |member| {
             const status = member.host.status_now();
             if (status.ready) last = status.node.last_index;
         }
         if (last == .zero) continue;
-        for (members) |*member| {
+        for (members) |member| {
             if (member.host.status_now().node.applied_index != last) break;
         } else return;
     }
     return error.TestNotSettled;
 }
 
-fn writers_check(writers: []const Writer, members: *[nodes_count]Member) !void {
+fn writers_check(writers: []const Writer, members: []const *Member) !void {
     const journal = &members[0].journal;
     var found: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer found.deinit(gpa);
     for (journal.numbers.items) |number| {
         try testing.expect(!(try found.getOrPut(gpa, number)).found_existing);
     }
-    for (members[1..]) |*member| {
+    for (members[1..]) |member| {
         try testing.expectEqualSlices(u64, journal.numbers.items, member.journal.numbers.items);
         try testing.expectEqual(journal.sum, member.journal.sum);
     }

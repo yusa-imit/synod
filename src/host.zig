@@ -31,6 +31,9 @@
 //!     unlock();
 //!     try host.wait(position, .none);                // Then answer.
 //!
+//! The cluster gets the nodes that the application wants, and loses those that it does not:
+//! `members_want`.
+//!
 //! If a later leader does not have what was appended, the host makes the application start again
 //! from the last snapshot and the log.
 //!
@@ -48,6 +51,7 @@ const driver_module = @import("driver.zig");
 const files_module = @import("host/files.zig");
 const interfaces = @import("interfaces.zig");
 const machine_module = @import("host/machine.zig");
+const members_module = @import("host/members.zig");
 const raft = @import("raft.zig");
 const records_module = @import("host/records.zig");
 const tcp = @import("tcp.zig");
@@ -88,6 +92,17 @@ pub const Options = struct {
     /// For tests. Without them the time and the chances of `io`.
     clock: ?interfaces.Clock = null,
     rng: ?interfaces.Rng = null,
+};
+
+/// Room for the numbers of a configuration.
+pub const MembersBuffer = [raft.membership.conf_ids_max]NodeId;
+
+/// The nodes of the cluster, as far as this node knows.
+pub const MembersNow = struct {
+    /// While a change is under way both the voters and the outgoing ones have a say.
+    configuration: Configuration,
+    /// Whether no change is under way.
+    is_settled: bool,
 };
 
 pub const Deps = struct {
@@ -144,6 +159,8 @@ pub const Host = struct {
     job: Job,
     /// It has been written, and waits until all that is in it is in the log for good.
     job_waits: bool,
+    /// Of `run`.
+    members: members_module.Members,
     helpers: Io.Group,
 
     /// Of the task that writes snapshots, of the one that sends them, of the one that receives.
@@ -167,6 +184,12 @@ pub const Host = struct {
     /// While this node leads: how far the others are.
     peers: [raft.peers_max]raft.Peer,
     peers_len: usize,
+    /// The voters, the outgoing ones and the learners, one after the other.
+    member_ids: MembersBuffer,
+    members_len: struct { voters: usize, outgoing: usize, learners: usize },
+    /// What `members_want` was told, until `run` has taken it.
+    wanted: [types.voters_max]NodeId,
+    wanted_len: usize,
     /// `status.ready` without `astray`, for `leads`.
     ready: std.atomic.Value(bool),
     /// What gathers for the next entries.
@@ -281,6 +304,7 @@ pub const Host = struct {
             .rng = options.rng orelse .init(&host.chance),
         });
         host.status.node = host.driver.node.status();
+        host.members_publish();
         host.files_tidy();
     }
 
@@ -311,6 +335,7 @@ pub const Host = struct {
                 .name = undefined,
             },
             .job_waits = false,
+            .members = .{},
             .helpers = .init,
             .writing = undefined,
             .reading = undefined,
@@ -324,6 +349,10 @@ pub const Host = struct {
             .phase = .running,
             .peers = undefined,
             .peers_len = 0,
+            .member_ids = undefined,
+            .members_len = .{ .voters = 0, .outgoing = 0, .learners = 0 },
+            .wanted = undefined,
+            .wanted_len = 0,
             .status = .{
                 .node = undefined,
                 .ready = false,
@@ -635,8 +664,55 @@ pub const Host = struct {
     pub const ConfChangeError = raft.ConfChangeError || Driver.Fault || error{HostStopped} ||
         Io.Cancelable;
 
+    /// The cluster should consist of `nodes`, in ascending order: of these and no others. Say so
+    /// on every node, whenever the application has learned of it, and again after the host was
+    /// made. Whoever leads sees to it, step by step (`host/members.zig`): a new node has to catch
+    /// up before it has a say, and no step is made that would leave the cluster without a majority.
+    /// So it can take as long as some node is away. `members_now` tells how far it is.
+    ///
+    /// The transport has to reach a new node before, and one that goes until it is no member. A new
+    /// node starts with the `configuration` of the others, without itself in it.
+    pub fn members_want(host: *Host, nodes: []const NodeId) void {
+        assert(nodes.len > 0);
+        const config = &host.options.raft;
+        assert(nodes.len <= config.voters_max);
+        // The entry of any change has room for all that it may name.
+        assert(config.learners_max > 0);
+        assert(config.message_limits.entry_bytes_max >= change_bytes_max(config));
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        @memcpy(host.wanted[0..nodes.len], nodes);
+        host.wanted_len = nodes.len;
+        // `run` looks at least once in every tick.
+    }
+
+    fn change_bytes_max(config: *const raft.Config) u32 {
+        const membership = raft.membership;
+        const ids_max = 2 * config.voters_max + config.learners_max;
+        return membership.conf_bytes_max - 8 * (membership.conf_ids_max - ids_max);
+    }
+
+    pub fn members_now(host: *Host, buffer: *MembersBuffer) MembersNow {
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        buffer.* = host.member_ids;
+        const len = &host.members_len;
+        const learners_at = len.voters + len.outgoing;
+        const node = &host.status.node;
+        return .{
+            .configuration = .{
+                .voters = buffer[0..len.voters],
+                .voters_outgoing = buffer[len.voters..][0..len.outgoing],
+                .learners = buffer[learners_at..][0..len.learners],
+            },
+            .is_settled = len.outgoing == 0 and
+                node.configuration_index.order(node.commit_index) != .gt,
+        };
+    }
+
     /// Begins the change of the cluster to the voters and learners of `target`. It goes on by
-    /// itself, and is over when `members` returns `target`. One is made at a time.
+    /// itself, and is over when `members_now` returns `target`. One is made at a time. This is for
+    /// whoever decides on each step: not together with `members_want`.
     pub fn conf_change(host: *Host, target: *const Configuration) ConfChangeError!void {
         const io = host.io;
         var change: Change = .{
@@ -739,6 +815,7 @@ pub const Host = struct {
         }
         try host.snapshot_come();
         try host.change_make();
+        try host.members_follow();
         try host.propose();
         try host.read_ask();
     }
@@ -868,6 +945,45 @@ pub const Host = struct {
         try host.stepped();
     }
 
+    /// Asks for the next change on the way to the members that the application wants.
+    fn members_follow(host: *Host) Driver.Fault!void {
+        const node = &host.driver.node;
+        const situation = situation: {
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            if (host.wanted_len > 0) host.members.want(host.wanted[0..host.wanted_len]);
+            const status = &host.status;
+            if (!status.ready or host.members.wanted_len == 0) return;
+            const current = node.configuration_current();
+            if (current.voters_outgoing.len > 0) return;
+            if (status.node.configuration_index.order(status.node.commit_index) == .gt) return;
+            const config = &host.options.raft;
+            break :situation members_module.Situation{
+                .current = current,
+                .self = config.id,
+                .term = status.node.term,
+                .last_index = status.node.last_index,
+                // Only this task changes them.
+                .peers = host.peers[0..host.peers_len],
+                .now_ms = host.driver.deps.clock.now_ms(),
+                .election_ms = @as(u64, config.election_ticks) * host.options.tick_ms,
+                .election_ticks = config.election_ticks,
+                .learners_max = config.learners_max,
+            };
+        };
+        const target = host.members.next(&situation) orelse return;
+        host.driver.conf_change(host.io, &target) catch |err| switch (err) {
+            // Then another turn tries again.
+            error.ConfChangeLogFull => return,
+            error.ConfChangeNotLeader, error.ConfChangePending => unreachable, // proof: see above.
+            else => {
+                assert(host.driver.stopped); // `members_want` was given nothing else to refuse.
+                return @errorCast(err);
+            },
+        };
+        try host.stepped();
+    }
+
     /// After every call of the driver.
     fn stepped(host: *Host) Driver.Fault!void {
         host.publish();
@@ -924,6 +1040,7 @@ pub const Host = struct {
         host.ready.store(ready and !host.astray, .release);
         status.node = node;
         host.peers_len = host.driver.node.peers_progress(&host.peers).len;
+        host.members_publish();
         if (!std.meta.eql(leadership_before, host.leadership_locked())) {
             host.leadership_changed.broadcast(io);
         }
@@ -933,6 +1050,24 @@ pub const Host = struct {
                 .failed => .failed,
             });
         }
+    }
+
+    fn members_publish(host: *Host) void {
+        const current = host.driver.node.configuration_current();
+        var at: usize = 0;
+        for ([_][]const NodeId{
+            current.voters,
+            current.voters_outgoing,
+            current.learners,
+        }) |nodes| {
+            @memcpy(host.member_ids[at..][0..nodes.len], nodes);
+            at += nodes.len;
+        }
+        host.members_len = .{
+            .voters = current.voters.len,
+            .outgoing = current.voters_outgoing.len,
+            .learners = current.learners.len,
+        };
     }
 
     fn positions_settle(host: *Host) void {
@@ -1331,4 +1466,5 @@ pub const Host = struct {
 test {
     _ = @import("host_test.zig");
     _ = @import("host/files.zig");
+    _ = @import("host/members.zig");
 }

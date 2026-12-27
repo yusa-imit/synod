@@ -86,6 +86,23 @@ snapshot makes some. So a log is tight when a quarter of it is left; then ordina
 application wait, and what the snapshot needs may go on into the last eighth (`room_is_kept`).
 `admission` says `wait_for_room` meanwhile, before the application has done anything.
 
+### Members (`Host.members_want`)
+
+The nodes that a cluster should have are data of the application, which has their addresses too: it
+appends the new list like any other record, and tells its host when it applies it. So every node
+knows of it, nobody has to wait for the change, and a leader that is new goes on with it.
+
+The leader compares that list with the configuration in every turn, and makes the next change if
+none is under way (`host/members.zig`). A node that is new is a learner first: with a voter that has
+nothing yet, the others could not lose one of them until it has the whole log. It votes when it got,
+within an election timeout, what the log had when that round began (thesis §4.2.1). One that is not
+wanted goes at once, a leader included, which steps down when the change is committed. No change is
+begun unless a majority of its voters has been heard within an election timeout: two of three nodes
+cannot become a cluster of their own while one of the two is away.
+
+A new node starts with the configuration of the others and is not in it, so it asks nobody for
+votes and waits until the leader sends it something.
+
 ## Consequences
 
 - Who leads is for others to know as well: `leadership`, and `leadership_wait` for a task that has to

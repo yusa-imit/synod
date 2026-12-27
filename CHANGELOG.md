@@ -60,6 +60,10 @@ All notable changes to this project are documented in this file. Format follows
   does not have it, the host starts the application again from the last snapshot and the log
   (`docs/adr/0013-ahead-and-files.md`). A leader whose application did something and could not
   append it resigns (`Driver.resign`, `Host.append_failed`).
+- `Host.members_want` says of which nodes the cluster should consist, and whoever leads sees to it: a
+  new node becomes a voter when it has caught up, one that is not wanted goes, and no step is made
+  that a majority could not commit. `Host.members_now` says how far that is
+  (`docs/adr/0013-ahead-and-files.md`).
 - `Host.leadership` says who leads, `leadership_wait` waits until that changes, and `peers_progress`
   says how far the other nodes are.
 - Snapshots of an application are files, as long as they need to be. One is written while the node
