@@ -45,6 +45,7 @@ core.
 | `synod.tcp` | A Transport over TCP. For a network that only the nodes are in: nothing is encrypted or authenticated. | implemented |
 | `synod.driver` | Executes Effects against Transport / LogStore / StateMachine. | implemented |
 | `synod.host` | Runs a driver for a whole program: append records, wait for a majority, read. | implemented |
+| `synod.group` | The servers of a group as a part of a program's data: where they are, and how one comes or goes. | implemented |
 | `synod.membership` | SWIM gossip protocol: ping, ping-req, suspicion, incarnation numbers. | planned |
 | `synod.detector` | φ-accrual failure detector. | planned |
 | `synod.clock` | Hybrid logical clock, Lamport clock, monotonic Clock interface. | planned |
