@@ -21,11 +21,13 @@ and the deterministic simulator `sim` are real, tested code: PreVote election, r
 and apply, snapshots, joint-consensus membership and ReadIndex. CI runs 1000 seeds of the simulator
 for every change (`zig build sim -Dseeds=N`) and checks that it catches faults that are planted.
 `synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk, and `tcp.Transport` carries
-messages between machines.
+messages between machines. `host.Host` runs a node with all of these for a program: see
+`examples/journal.zig`, a journal on three machines. `zig build test-kill` kills its leader 100
+times while clients write, and no line that was said to be safe may be gone.
 
-Not there yet: something that runs a node with all of these, lease reads, SWIM `membership`,
-`detector` and `clock`, which are stubs (`error.NotImplemented`). No program runs synod in
-production. Treat it as a pre-release consensus core.
+Not there yet: lease reads, SWIM `membership`, `detector` and `clock`, which are stubs
+(`error.NotImplemented`). No program runs synod in production. Treat it as a pre-release consensus
+core.
 
 ## Modules
 
@@ -38,6 +40,7 @@ production. Treat it as a pre-release consensus core.
 | `synod.wire` | The bytes of a message between two nodes: a frame with a version and a checksum. | implemented |
 | `synod.tcp` | A Transport over TCP. For a network that only the nodes are in: nothing is encrypted or authenticated. | implemented |
 | `synod.driver` | Executes Effects against Transport / LogStore / StateMachine. | implemented |
+| `synod.host` | Runs a driver for a whole program: append records, wait for a majority, read. | implemented |
 | `synod.membership` | SWIM gossip protocol: ping, ping-req, suspicion, incarnation numbers. | planned |
 | `synod.detector` | φ-accrual failure detector. | planned |
 | `synod.clock` | Hybrid logical clock, Lamport clock, monotonic Clock interface. | planned |
@@ -72,6 +75,8 @@ exe.root_module.addImport("synod_strata", disk);
 ```bash
 zig build            # library + CLI
 zig build test       # unit tests
+zig build test-kill  # kill the leader of three processes 100 times
+zig build examples   # examples/journal.zig → zig-out/bin/journal
 zig build bench      # benchmarks
 zig build docs       # API docs → zig-out/docs
 ```

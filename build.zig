@@ -5,6 +5,8 @@
 //!   zig build            — build library + CLI
 //!   zig build test       — run all unit tests
 //!   zig build test-strata — run only those of the adapter on strata
+//!   zig build test-kill  — kill the leader of three processes 100 times (-- KILLS)
+//!   zig build examples   — build the examples into zig-out/bin
 //!   zig build bench      — run benchmarks (ReleaseFast recommended)
 //!   zig build sim        — seed sweep of the simulator (-Dseeds=N, -Dseed=S, -Dplant=NAME)
 //!   zig build docs       — generate API docs into zig-out/docs
@@ -220,6 +222,55 @@ fn add_strata_module(
     const strata_step = b.step("test-strata", "Run only the tests of the adapter on strata");
     strata_step.dependOn(&b.addRunArtifact(tests).step);
     test_step.dependOn(strata_step);
+
+    const adapter = b.createModule(.{
+        .root_source_file = root,
+        .target = target,
+        .optimize = optimize,
+        .imports = imports,
+    });
+    adapter.addImport("strata", strata.module("strata"));
+    add_journal_steps(b, target, optimize, &.{
+        .{ .name = "synod", .module = mod },
+        .{ .name = "synod_strata", .module = adapter },
+    }, test_step);
+}
+
+/// The example, a journal on three machines, and the test that kills its leader again and again.
+fn add_journal_steps(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    imports: []const std.Build.Module.Import,
+    test_step: *std.Build.Step,
+) void {
+    const journal = b.addExecutable(.{
+        .name = "journal",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/journal.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    });
+    const examples_step = b.step("examples", "Build the examples into zig-out/bin");
+    examples_step.dependOn(&b.addInstallArtifact(journal, .{}).step);
+
+    const kill = b.addExecutable(.{
+        .name = "journal-kill",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/journal_kill.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_kill = b.addRunArtifact(kill);
+    run_kill.addArtifactArg(journal);
+    run_kill.addPassthruArgs();
+    const kill_step = b.step("test-kill", "Kill the leader of three processes 100 times");
+    kill_step.dependOn(&run_kill.step);
+    test_step.dependOn(&journal.step);
+    test_step.dependOn(&kill.step);
 }
 
 fn add_docs_step(b: *std.Build, mod_tests: *std.Build.Step.Compile) void {
