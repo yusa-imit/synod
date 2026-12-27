@@ -421,19 +421,6 @@ test "response: a rejection backs next up to the conflict run and resends in one
     try testing.expectEqual(progress_module.State.replicate, peers(&rig)[0].state);
 }
 
-test "response: a shorter follower log (no conflict hint) backs next up by exactly one entry" {
-    var rig: Rig = undefined;
-    try rig.init_fixed(testing.allocator, config, &logged, low);
-    defer rig.deinit(testing.allocator);
-    const r2 = try round_to(try elect(&rig), 2); // Election send prev 3, next 4.
-
-    const request = try sole_append(try recv(&rig, rejected(2, r2, 4, 0, 0)), 2);
-    const want = [_]Entry{ fixtures.base_entries[2], fixtures.entry(4, 4, "") };
-    try expect_batch(request, 2, 2, &want);
-    try testing.expectEqual(idx(3), peers(&rig)[0].next);
-    try testing.expectEqual(@as(u32, 1), peers(&rig)[0].inflight_count);
-}
-
 test "response: a stale rejection removes only its record, a live one discards the window" {
     var rig: Rig = undefined;
     const p = try pipeline(&rig);
@@ -647,6 +634,30 @@ test "response: a late rejection of a probe backs next up and resends at once" {
     // The same answer to the rounds sent before says nothing about this one.
     for (round..request.round) |earlier| {
         try expect_dropped(&rig, rejected(2, earlier, at, 2, 1));
+    }
+}
+
+test "response: a peer whose log ends earlier is asked from its end at once" {
+    // The last entry of the peer, and what the leader asks for: the end of the log if it has the
+    // same entry, and the one before if it has another.
+    const cases = [_]struct { last: [2]u64, prev: u64 }{
+        .{ .last = .{ 0, 0 }, .prev = 0 },
+        .{ .last = .{ 1, 1 }, .prev = 1 },
+        .{ .last = .{ 2, 2 }, .prev = 2 },
+        .{ .last = .{ 2, 1 }, .prev = 1 },
+    };
+    for (cases) |case| {
+        var rig: Rig = undefined;
+        try rig.init_fixed(testing.allocator, config, &logged, low);
+        defer rig.deinit(testing.allocator);
+        const at = @backingInt(rig.node.status().term) + 1;
+        const round = try round_to(try elect(&rig), 2);
+        const response = rejected(2, round, at, case.last[0], case.last[1]);
+        const request = try sole_append(try recv(&rig, response), 2);
+        try testing.expectEqual(idx(case.prev), request.prev_log_index);
+        try testing.expectEqual(@as(usize, @intCast(4 - case.prev)), request.entries.len);
+        try testing.expectEqual(idx(case.prev + 1), peers(&rig)[0].next);
+        try testing.expectEqual(@as(u32, 1), peers(&rig)[0].inflight_count);
     }
 }
 

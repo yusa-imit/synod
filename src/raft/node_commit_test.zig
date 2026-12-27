@@ -294,7 +294,7 @@ fn peers_hold_old_entry(h: *Harness) ![2]AppendRequest {
     for (probes, 0..) |probe, i| {
         const peer: u64 = i + 2;
         try testing.expectEqual(@as(u64, 3), last_of(probe));
-        const reject: types.AppendOutcome = .{ .rejected = .{ .index = idx(0), .term = term(0) } };
+        const reject: types.AppendOutcome = .{ .rejected = .{ .index = idx(1), .term = term(1) } };
         const back = try append_to(try recv(h, response(peer, probe.round, reject)), peer);
         try testing.expectEqual(@as(u64, 2), last_of(back)); // Entry 2, term 2, alone.
         const after = try recv(h, accepted(peer, back.round, 3, 2));

@@ -101,15 +101,15 @@ pub const Progress = struct {
     }
 
     /// Where to resume after a rejection of a request whose `prev_log_index` was `prev_log_index`:
-    /// the follower's conflict index clamped to at most `prev_log_index`, or `prev_log_index`
-    /// itself when the follower's log was shorter (`conflict.index == .zero`, no hint).
+    /// the follower's conflict index clamped to at most `prev_log_index`, or the first entry when
+    /// the follower's log was empty (`conflict.index == .zero`).
     /// Precondition: `prev_log_index >= 1`. The result is in `[1, prev_log_index]`.
     pub fn backtrack_hint(conflict: Conflict, prev_log_index: Index) Index {
         const prev = @backingInt(prev_log_index);
         assert(prev >= 1);
 
         const at = @backingInt(conflict.index);
-        const result = if (at == 0) prev else @min(at, prev);
+        const result = @max(1, @min(at, prev));
         assert(result >= 1);
         assert(result <= prev);
         return @fromBackingInt(@intCast(result));

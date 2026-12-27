@@ -16,7 +16,7 @@ const Progress = progress_module.Progress;
 const idx = fixtures.idx;
 const term = fixtures.term;
 
-/// A rejection hint at index `at` (`0` = the follower's log is shorter than `prev_log_index`).
+/// A rejection hint at index `at` (`0` = the follower's log is empty).
 fn hint(at: u64) Conflict {
     return .{ .index = idx(at), .term = if (at == 0) .zero else term(1) };
 }
@@ -192,10 +192,10 @@ test "progress: an accepted zero on an empty log never advances but still enters
     try testing.expectEqual(@as(u32, 0), p.inflight_count);
 }
 
-test "progress: backtrack_hint uses the conflict index, steps back one on a shorter log" {
+test "progress: backtrack_hint uses the conflict index, and goes to the start of an empty log" {
     const cases = [_]struct { conflict: u64, prev: u64, want: u64 }{
         .{ .conflict = 4, .prev = 10, .want = 4 }, // Fast backtrack to the conflicting term.
-        .{ .conflict = 0, .prev = 10, .want = 10 }, // Shorter log: unknown hint, prev itself.
+        .{ .conflict = 0, .prev = 10, .want = 1 }, // An empty log.
         .{ .conflict = 15, .prev = 10, .want = 10 }, // Hint beyond prev is clamped to prev.
         .{ .conflict = 10, .prev = 10, .want = 10 }, // Equal is its own clamp.
         .{ .conflict = 1, .prev = 10, .want = 1 }, // Lowest real index.
@@ -218,12 +218,12 @@ test "progress: a rejection backtracks next to the conflict hint and falls back 
     try testing.expectEqual(progress_module.State.probe, p.state);
 }
 
-test "progress: a rejection from a shorter follower log steps next back by one" {
+test "progress: a rejection from an empty follower log takes next to the first entry" {
     var p = Progress.init(idx(10), 4);
     p.on_send(idx(10));
     try testing.expect(p.on_rejected(hint(0), idx(10)));
     try p.check_invariants();
-    try testing.expectEqual(idx(10), p.next);
+    try testing.expectEqual(idx(1), p.next);
 }
 
 test "progress: a hint above prev_log_index is clamped, never moving next forward" {
@@ -484,8 +484,7 @@ const Reference = struct {
         if (prev <= r.acked) return false; // The follower already holds more than prev.
         if (prev >= r.to_send) return false; // Every live request had prev <= to_send - 1.
         if (!r.pipelined and prev + 1 != r.to_send) return false; // Not the live request.
-        var target = prev; // A shorter log gives no hint: step back to prev itself.
-        if (hint_at != 0 and hint_at < prev) target = hint_at;
+        var target = @max(1, @min(hint_at, prev)); // An empty log gives 0.
         if (target <= r.acked) target = r.acked + 1;
         r.to_send = target;
         r.pipelined = false;

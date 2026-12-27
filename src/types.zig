@@ -177,7 +177,8 @@ pub const VoteResponse = struct {
 };
 
 /// A rejected `AppendEntries`: the follower's term at `prev_log_index`, and — for fast
-/// backtrack (Raft thesis §5.3) — that term's first index. A shorter log reports `.zero`.
+/// backtrack (Raft thesis §5.3) — that term's first index. A shorter log reports its last entry,
+/// and an empty one `.zero`.
 pub const Conflict = struct {
     index: Index,
     term: Term,
