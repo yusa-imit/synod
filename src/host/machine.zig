@@ -356,24 +356,37 @@ pub const Machine = struct {
         const bytes = try reader.takeArray(files_module.name_size);
         const name = files_module.name_decode(bytes) orelse
             return error.StateMachineSnapshotInvalid;
+        const application = machine.application;
+        const has_disk = application.vtable.keep != null;
+        // It would have what is wrong on its disk before the end of the file says so.
+        if (has_disk) try machine.file_check(&name);
         machine.files.open(&name, machine.reading) catch return error.StateMachineSnapshotInvalid;
         defer machine.reading.close();
         const file = machine.reading.interface();
         const header = try machine.header_take(file, &name);
         // Whatever the application had done is gone.
         if (machine.own) |own| own.vtable.close(own.ptr);
-        const application = machine.application;
         machine.have = application.has() orelse .zero;
-        if (application.vtable.keep == null or machine.have.order(header.last) == .lt) {
+        if (!has_disk or machine.have.order(header.last) == .lt) {
             // What an application kept on its disk is not there any more.
             if (!header.is_whole) return error.StateMachineSnapshotInvalid;
             try application.vtable.restore(application.ptr, file, header.has);
             machine.have = header.has;
         }
-        if (!machine.reading.verify()) return error.StateMachineSnapshotInvalid;
+        if (!has_disk and !machine.reading.verify()) return error.StateMachineSnapshotInvalid;
         if (machine.term == machine.own_term) {
             machine.own_applied = machine.records.offset();
         } else machine.own_skipped = true;
+    }
+
+    /// Reads a file once, to see whether it is what its name says.
+    fn file_check(
+        machine: *Machine,
+        name: *const files_module.Name,
+    ) error{StateMachineSnapshotInvalid}!void {
+        machine.files.open(name, machine.reading) catch return error.StateMachineSnapshotInvalid;
+        defer machine.reading.close();
+        if (!machine.reading.verify()) return error.StateMachineSnapshotInvalid;
     }
 
     fn header_take(

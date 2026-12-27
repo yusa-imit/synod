@@ -7,6 +7,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- An application that keeps its data itself (`Application.keep`) got all of a snapshot whose file the disk
+  had damaged since it was written, and had committed it by the time the host noticed. The host reads
+  the file once before it hands it over.
 - A cluster could be left without a leader for good after a membership change, though every node
   was up. A node ignored whoever was not in its own configuration, so one that had been away
   during a change never followed the leader that the change had brought, and a new member did not

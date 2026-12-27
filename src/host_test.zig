@@ -891,6 +891,42 @@ test "host: a node whose log or whose data is gone does not start" {
     try testing.expectError(error.LogLost, Host.begin(io, gpa, node_of(1), false, deps));
 }
 
+test "host: an application with a disk of its own gets nothing of a snapshot that is damaged" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var store: store_module.MemoryStore = undefined;
+    try store.init(gpa, store_options);
+    defer store.deinit(gpa);
+    var first: Journal = try .init_kept();
+    defer first.deinit();
+    for (0..40) |_| try first.add("a number");
+    var deps: host_module.Deps = .{
+        .store = .init(&store),
+        .transport = undefined,
+        .file_transport = undefined,
+        .dir = tmp.dir,
+        .application = first.application(),
+    };
+    try Host.begin(io, gpa, node_of(1), false, deps);
+
+    // The last byte is in the last number.
+    var files = tmp.dir.iterate();
+    const entry = (try files.next(io)).?;
+    const file = try tmp.dir.openFile(io, entry.name, .{ .mode = .read_write });
+    const last = try file.length(io) - 1;
+    try file.writePositionalAll(io, "!", last);
+    file.close(io);
+
+    var journal: Journal = try .init_kept();
+    defer journal.deinit();
+    deps.application = journal.application();
+    var host: Host = undefined;
+    const damaged = host.init(io, gpa, &options_of(1), &configuration, deps);
+    try testing.expectError(error.StateMachineSnapshotInvalid, damaged);
+    try testing.expectEqual(0, journal.disk.?.restored_count);
+    try testing.expectEqual(0, journal.numbers.items.len);
+}
+
 test "host: a cluster begins with what its first member has" {
     for ([_]Way{ .behind, .ahead, .kept }) |way| {
         var members: [2]Member = undefined;
