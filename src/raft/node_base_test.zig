@@ -274,7 +274,7 @@ test "base leader: a peer backtracking to the base is sent prev = base with the 
     const first = try fixtures.append_to(won, 2);
     try testing.expectEqual(idx(7), first.prev_log_index);
 
-    const effects = try recv(&rig, rejected_at(2, first.round, 5)); // Resume at next = 5.
+    const effects = try recv(&rig, rejected_at(2, first.round, 4)); // The peer ends at the base.
     const request = try fixtures.append_to(effects, 2);
     try testing.expectEqual(idx(4), request.prev_log_index);
     try testing.expectEqual(term(1), request.prev_log_term); // The base term.
@@ -289,10 +289,10 @@ test "base leader: a peer needing entries below the base gets nothing until a sn
 
     const won = try lead(&rig);
     const first = try fixtures.append_to(won, 2);
-    const probe = try recv(&rig, rejected_at(2, first.round, 5));
+    const probe = try recv(&rig, rejected_at(2, first.round, 4));
     const at_base = try fixtures.append_to(probe, 2);
 
-    const effects = try recv(&rig, rejected_at(2, at_base.round, 4)); // next = 4: first = 3 < 4.
+    const effects = try recv(&rig, rejected_at(2, at_base.round, 3)); // Is 3 the same? Who knows.
     try testing.expectEqual(@as(u32, 0), fixtures.count_effects(effects, .send));
     try testing.expectEqual(Role.leader, rig.node.status().role);
 }

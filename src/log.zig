@@ -233,8 +233,9 @@ pub const Log = struct {
     /// peer-supplied `prev_log_index`/`prev_log_term` pair before this is ever called. Returns
     /// `null` when there is no conflict: either `prev_log_index == .zero` (Raft's "no previous
     /// entry" sentinel always matches) or the term this log holds at `prev_log_index` equals
-    /// `prev_log_term`. Returns `Conflict{ .zero, .zero }` when `prev_log_index` is past
-    /// `last_index()` — the follower's log is simply shorter than the leader believes. Otherwise
+    /// `prev_log_term`. Returns the last entry when `prev_log_index` is past `last_index()` — the
+    /// follower's log is simply shorter than the leader believes — or zeroes if it is empty:
+    /// without it the leader would have to go back one entry with every round trip. Otherwise
     /// returns the conflicting term actually held at `prev_log_index`, together with the first
     /// index of that term's contiguous run, found by scanning backward but never below
     /// `base.index + 1`; a mismatch at `base.index` itself reports `base.index`. Precondition:
@@ -248,7 +249,7 @@ pub const Log = struct {
         assert(prev_log_index.order(self.base.index) != .lt);
 
         if (prev_log_index.order(self.last_index()) == .gt) {
-            return .{ .index = .zero, .term = .zero };
+            return .{ .index = self.last_index(), .term = self.last_term() };
         }
 
         const conflict_term = self.term_live(prev_log_index);
@@ -504,7 +505,7 @@ test "log: conflict_at at prev_log_index zero always matches, empty or not" {
     try testing.expectEqual(@as(?Conflict, null), log.conflict_at(.zero, .zero));
 }
 
-test "log: conflict_at reports a shorter log's boundary as zero, including the empty log" {
+test "log: conflict_at reports the last entry of a shorter log, zero if it is empty" {
     var empty_log: Log = undefined;
     try empty_log.init(testing.allocator, .{ .entries_max = 4 });
     defer empty_log.deinit(testing.allocator);
@@ -522,7 +523,7 @@ test "log: conflict_at reports a shorter log's boundary as zero, including the e
 
     // prev_log_index (5) is past last_index() (2): the follower's log is shorter.
     try testing.expectEqual(
-        expected_zero,
+        Conflict{ .index = @fromBackingInt(2), .term = @fromBackingInt(5) },
         log.conflict_at(@fromBackingInt(5), @fromBackingInt(9)).?,
     );
 }
@@ -597,7 +598,7 @@ test "log: conflict_at does not scan below index 1 when the conflicting run star
 fn reference_conflict_at(log: *const Log, prev_log_index: Index, prev_log_term: Term) ?Conflict {
     if (prev_log_index == .zero) return null;
     if (prev_log_index.order(log.last_index()) == .gt) {
-        return .{ .index = .zero, .term = .zero };
+        return .{ .index = log.last_index(), .term = log.last_term() };
     }
     // Proof: prev_log_index >= base.index in every caller, so it is never compacted.
     const actual_term = log.term_at(prev_log_index) catch unreachable; // proof: see above.
@@ -1181,19 +1182,20 @@ test "log: conflict_at backward scan stops at base.index + 1 even when base.term
     try testing.expectEqual(@as(?Conflict, null), log.conflict_at(index_of(13), term_of(4)));
 }
 
-test "log: conflict_at past last_index reports the zero boundary above a base" {
+test "log: conflict_at past last_index reports the last entry, or the base without one" {
     var log: Log = undefined;
     try log.init(testing.allocator, .{ .entries_max = 4 });
     defer log.deinit(testing.allocator);
     log.reset(test_base(10, 3));
-    const expected_zero: Conflict = .{ .index = .zero, .term = .zero };
 
     // Empty log at its base: base.index + 1 is already past the end.
-    try testing.expectEqual(expected_zero, log.conflict_at(index_of(11), term_of(1)).?);
+    const at_base: Conflict = .{ .index = index_of(10), .term = term_of(3) };
+    try testing.expectEqual(at_base, log.conflict_at(index_of(11), term_of(1)).?);
     try testing.expectEqual(@as(?Conflict, null), log.conflict_at(index_of(10), term_of(3)));
 
     try log.append(test_entry(11, 3));
-    try testing.expectEqual(expected_zero, log.conflict_at(index_of(12), term_of(3)).?);
+    const at_last: Conflict = .{ .index = index_of(11), .term = term_of(3) };
+    try testing.expectEqual(at_last, log.conflict_at(index_of(12), term_of(3)).?);
 }
 
 /// Runs the compacted-log `conflict_at` comparison for one seed.

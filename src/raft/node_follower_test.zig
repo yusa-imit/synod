@@ -177,7 +177,7 @@ const leader_old: u64 = 10;
 const Figure = struct {
     follower: []const u64,
     /// The conflicts the follower must send, in order, to a leader that backs `next` up to
-    /// `conflict.index` (or to 1 for a shorter log) after probing at `next = 11`.
+    /// `conflict.index`, or to the one after if it has the same entry, from `next = 11`.
     rejects: []const [2]u64,
     /// The truncate effect of the accepting step (0 = none) and the entries it appends.
     truncate: u64,
@@ -209,7 +209,8 @@ fn converge(figure: Figure) !void {
         try testing.expectEqual(@as(?u64, null), try truncate_of(effects));
         try testing.expectEqual(@as(usize, 0), (try appended_of(effects)).len);
         try fixtures.expect_entries_equal(start, rig.node.entries());
-        next = if (want[0] == 0) 1 else want[0];
+        const is_same = leader_terms[want[0] - 1] == want[1];
+        next = want[0] + @intFromBool(is_same);
         round += 1;
     }
 
@@ -237,7 +238,7 @@ fn converge(figure: Figure) !void {
 test "follower: figure 7 (a) missing one entry gets it appended" {
     try converge(.{
         .follower = &.{ 1, 1, 1, 4, 4, 5, 5, 6, 6 },
-        .rejects = &.{.{ 0, 0 }},
+        .rejects = &.{.{ 9, 6 }},
         .truncate = 0,
         .appended = 1,
     });
@@ -246,7 +247,7 @@ test "follower: figure 7 (a) missing one entry gets it appended" {
 test "follower: figure 7 (b) far behind log gets the whole missing tail" {
     try converge(.{
         .follower = &.{ 1, 1, 1, 4 },
-        .rejects = &.{.{ 0, 0 }},
+        .rejects = &.{.{ 4, 4 }},
         .truncate = 0,
         .appended = 6,
     });
@@ -273,7 +274,7 @@ test "follower: figure 7 (d) two extra entries of a later term are cut by the ne
 test "follower: figure 7 (e) divergent suffix is truncated at the first conflict" {
     try converge(.{
         .follower = &.{ 1, 1, 1, 4, 4, 4, 4 },
-        .rejects = &.{.{ 0, 0 }},
+        .rejects = &.{ .{ 7, 4 }, .{ 4, 4 } },
         .truncate = 6,
         .appended = 5,
     });
@@ -290,7 +291,7 @@ test "follower: figure 7 (f) backs up through two term runs then truncates at in
 
 // ---- rejection shapes ----------------------------------------------------------------------
 
-test "follower: prev beyond a shorter log is refused with conflict zero and nothing changes" {
+test "follower: prev beyond a shorter log is refused with its last entry and nothing changes" {
     var buffer: [3]Entry = undefined;
     const start = log_from(&buffer, &.{ 1, 2, 3 });
     const restore = restore_at(5, 0, start);
@@ -301,7 +302,7 @@ test "follower: prev beyond a shorter log is refused with conflict zero and noth
     try tick_n(&rig, 4);
     const batch = [_]Entry{entry_of(6, 5)};
     const effects = try recv(&rig, append_msg(2, 5, 5, 3, 9, &batch));
-    try expect_rejected(effects, 9, 5, 0, 0);
+    try expect_rejected(effects, 9, 5, 3, 3);
     try testing.expectEqual(@as(usize, 2), effects.items.len); // The reply, then leader_changed.
     try testing.expect(effects.items[1] == .leader_changed);
     try fixtures.expect_entries_equal(start, rig.node.entries());
@@ -738,7 +739,10 @@ const Reference = struct {
     ) types.AppendOutcome {
         ref.truncate = 0;
         ref.appended = 0;
-        if (prev > ref.len) return .{ .rejected = .{ .index = idx(0), .term = term(0) } };
+        if (prev > ref.len) {
+            const last_term = if (ref.len == 0) 0 else ref.terms[ref.len - 1];
+            return .{ .rejected = .{ .index = idx(ref.len), .term = term(last_term) } };
+        }
         if (prev > 0 and ref.terms[prev - 1] != prev_term) {
             const bad = ref.terms[prev - 1];
             var first = prev;

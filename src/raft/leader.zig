@@ -273,7 +273,7 @@ pub fn step_response(node: *Node, reply: *const AppendResponse) void {
             assert(node.effects_len <= effects_response_max);
             return;
         },
-        .rejected => |conflict| if (p.on_rejected(conflict, round.prev)) {
+        .rejected => |conflict| if (p.on_rejected(resume_at(node, conflict), round.prev)) {
             send_slot(node, slot, peer); // The window is gone, so every record is dead.
         } else {
             remove_record(node, slot, at);
@@ -332,6 +332,17 @@ pub fn slot_of(node: *const Node, peer: NodeId) ?u32 {
         if (held == peer) return @intCast(slot);
     }
     return null;
+}
+
+/// `conflict` as the place to go on from. If this log has the very entry that the peer names, the
+/// two are the same up to there, and what comes after it is wanted next.
+fn resume_at(node: *const Node, conflict: Conflict) Conflict {
+    if (conflict.index.order(node.log.last_index()) != .lt) return conflict;
+    const term = node.log.term_at(conflict.index) catch |err| switch (err) {
+        error.LogCompacted => return conflict,
+    };
+    if (conflict.index == .zero or term != conflict.term) return conflict;
+    return .{ .index = conflict.index.next(), .term = term };
 }
 
 /// The position among `slot`'s live records (oldest first) of the one with id `round`. For a peer
@@ -601,6 +612,7 @@ const types = @import("../types.zig");
 
 const AppendResponse = types.AppendResponse;
 const Config = node_module.Config;
+const Conflict = types.Conflict;
 const Index = types.Index;
 const InvariantError = node_module.InvariantError;
 const Node = node_module.Node;

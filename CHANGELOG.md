@@ -32,6 +32,9 @@ All notable changes to this project are documented in this file. Format follows
   election: it asked a peer where to go on, asked again on the next heartbeat, and threw away the
   answer to the first question. No entry of its term was committed. The answer to any of these
   counts now, and only the first one carries entries.
+- A leader took one round trip for every entry that a follower's log was shorter than its own, only
+  to find out where to go on: seconds or minutes for one that had been away. A follower says now
+  where its log ends (`Conflict`), and the leader goes there at once.
 - A ReadIndex read waited for the next heartbeat. It asks the quorum at once and takes one round
   trip, two at most when many come together.
 
