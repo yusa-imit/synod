@@ -48,6 +48,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `synod.tcp.Transport` sends messages to other machines over TCP. `send` never waits, a connection
+  that has ended or fallen silent is made again, and bytes that are no messages end their connection
+  and nothing else (`docs/adr/0011-messages-on-a-wire.md`).
 - `synod.wire` turns a message into bytes and back, with a version and a checksum
   (`docs/adr/0011-messages-on-a-wire.md`). Whatever the bytes are, `decode` returns a message or an
   error and reads nothing outside them.

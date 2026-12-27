@@ -20,11 +20,12 @@ zoltraak의 복제가 이 위에 놓일 예정이며, 아직 어느 쪽에도 �
 and the deterministic simulator `sim` are real, tested code: PreVote election, replication, commit
 and apply, snapshots, joint-consensus membership and ReadIndex. CI runs 1000 seeds of the simulator
 for every change (`zig build sim -Dseeds=N`) and checks that it catches faults that are planted.
-`synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk.
+`synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk, and `tcp.Transport` carries
+messages between machines.
 
-Not there yet: a network transport, lease reads, SWIM `membership`, `detector` and `clock`, which
-are stubs (`error.NotImplemented`). No program runs synod in production. Treat it as a pre-release
-consensus core.
+Not there yet: something that runs a node with all of these, lease reads, SWIM `membership`,
+`detector` and `clock`, which are stubs (`error.NotImplemented`). No program runs synod in
+production. Treat it as a pre-release consensus core.
 
 ## Modules
 
@@ -35,6 +36,7 @@ consensus core.
 | `synod.log` | In-memory Raft log with append/truncate/term lookup and invariant validation. | implemented |
 | `synod.raft` | Pure state machine: election (PreVote), replication, commit and apply, snapshots, joint-consensus membership, ReadIndex. | implemented |
 | `synod.wire` | The bytes of a message between two nodes: a frame with a version and a checksum. | implemented |
+| `synod.tcp` | A Transport over TCP. For a network that only the nodes are in: nothing is encrypted or authenticated. | implemented |
 | `synod.driver` | Executes Effects against Transport / LogStore / StateMachine. | implemented |
 | `synod.membership` | SWIM gossip protocol: ping, ping-req, suspicion, incarnation numbers. | planned |
 | `synod.detector` | φ-accrual failure detector. | planned |
@@ -42,7 +44,7 @@ consensus core.
 | `synod.store` | In-memory LogStore for tests and simulation. | implemented |
 | `synod.sim` | Deterministic simulation: virtual clock, virtual network (delay, loss, partition, reorder), scenarios, Raft safety invariants, linearizability checker. | implemented |
 | `synod_strata` | `DiskLog`, the LogStore on a disk, in the write-ahead log of strata. A module of its own. | implemented |
-| `synod.adapters` | Opt-in adapters: a Transport. | planned |
+| `synod.adapters` | Opt-in adapters: a Transport on sirocco. | planned |
 
 ## Install
 

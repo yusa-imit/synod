@@ -24,6 +24,7 @@ pub const detector = @import("detector.zig");
 pub const clock = @import("clock.zig");
 pub const store = @import("store.zig");
 pub const wire = @import("wire.zig");
+pub const tcp = @import("tcp.zig");
 pub const sim = @import("sim.zig");
 pub const adapters = @import("adapters.zig");
 
