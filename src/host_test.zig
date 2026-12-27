@@ -5,6 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const files_module = @import("host/files.zig");
+const header_module = @import("host/header.zig");
 const host_module = @import("host.zig");
 const interfaces = @import("interfaces.zig");
 const raft = @import("raft.zig");
@@ -48,24 +49,96 @@ const Journal = struct {
     numbers: std.ArrayList(u64) = .empty,
     /// Of all bytes of all records.
     sum: u64 = 0,
+    at: Position = .zero,
     /// For the tasks of a writer that is ahead.
     mutex: std.Io.Mutex = .init,
+    /// Of one that keeps what it has on a disk itself.
+    disk: ?Disk = null,
     /// Nothing comes of every third snapshot.
     copies_count: u32 = 0,
     is_abandoned: bool = false,
 
-    fn deinit(journal: *Journal) void {
-        journal.numbers.deinit(gpa);
+    /// What it was after each record since the last sync, that one included. After a power cut the
+    /// journal is one of them.
+    const Disk = struct {
+        states: std.ArrayList(State) = .empty,
+        restored_count: u32 = 0,
+
+        const State = struct { numbers: []u64, sum: u64, at: Position };
+    };
+
+    fn init_kept() !Journal {
+        var journal: Journal = .{ .disk = .{} };
+        try journal.state_note();
+        return journal;
     }
 
+    fn deinit(journal: *Journal) void {
+        journal.numbers.deinit(gpa);
+        const disk = &(journal.disk orelse return);
+        journal.states_drop(disk.states.items.len);
+        disk.states.deinit(gpa);
+    }
+
+    const vtable: host_module.Application.VTable = .{
+        .enter = enter,
+        .leave = leave,
+        .apply = apply,
+        .hold = hold,
+        .restore = restore,
+    };
+    const vtable_kept: host_module.Application.VTable = .{
+        .enter = enter,
+        .leave = leave,
+        .apply = apply,
+        .hold = hold,
+        .restore = restore,
+        .keep = .{ .has = has, .sync = sync },
+    };
+
     fn application(journal: *Journal) host_module.Application {
-        return .{ .ptr = journal, .vtable = &.{
-            .enter = enter,
-            .leave = leave,
-            .apply = apply,
-            .hold = hold,
-            .restore = restore,
-        } };
+        return .{
+            .ptr = journal,
+            .vtable = if (journal.disk == null) &vtable else &vtable_kept,
+        };
+    }
+
+    fn state_note(journal: *Journal) !void {
+        const disk = &(journal.disk orelse return);
+        const numbers = try gpa.dupe(u64, journal.numbers.items);
+        errdefer gpa.free(numbers);
+        try disk.states.append(gpa, .{ .numbers = numbers, .sum = journal.sum, .at = journal.at });
+    }
+
+    fn states_drop(journal: *Journal, count: usize) void {
+        const states = &journal.disk.?.states;
+        for (states.items[0..count]) |state| gpa.free(state.numbers);
+        states.replaceRangeAssumeCapacity(0, count, &.{});
+    }
+
+    /// What is on the disk after a power cut.
+    fn lose_power(journal: *Journal, random: std.Random) !void {
+        const states = &journal.disk.?.states;
+        const survivor = random.uintLessThan(usize, states.items.len);
+        journal.states_drop(survivor);
+        while (states.items.len > 1) gpa.free(states.pop().?.numbers);
+        const state = states.items[0];
+        journal.numbers.clearRetainingCapacity();
+        try journal.numbers.appendSlice(gpa, state.numbers);
+        journal.sum = state.sum;
+        journal.at = state.at;
+    }
+
+    fn has(ptr: *anyopaque) Position {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        return journal.at;
+    }
+
+    fn sync(ptr: *anyopaque) (StateMachine.ApplyError || std.Io.Cancelable)!void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.mutex.lockUncancelable(io);
+        defer journal.mutex.unlock(io);
+        journal.states_drop(journal.disk.?.states.items.len - 1);
     }
 
     fn enter(ptr: *anyopaque) void {
@@ -78,10 +151,17 @@ const Journal = struct {
         journal.mutex.unlock(io);
     }
 
-    fn apply(ptr: *anyopaque, record: []const u8) StateMachine.ApplyError!void {
+    fn apply(ptr: *anyopaque, record: []const u8, at: Position) StateMachine.ApplyError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
+        std.debug.assert(at.order(journal.at) == .gt);
+        journal.at = at;
+        journal.add(record) catch return error.StateMachineFailed;
+        journal.state_note() catch return error.StateMachineFailed;
+    }
+
+    fn add(journal: *Journal, record: []const u8) !void {
         const number = std.mem.readInt(u64, record[0..8], .little);
-        journal.numbers.append(gpa, number) catch return error.StateMachineFailed;
+        try journal.numbers.append(gpa, number);
         journal.sum = std.hash.XxHash64.hash(journal.sum, record);
     }
 
@@ -114,10 +194,16 @@ const Journal = struct {
         gpa.destroy(journal);
     }
 
-    fn restore(ptr: *anyopaque, from: ?*std.Io.Reader) StateMachine.RestoreError!void {
+    fn restore(
+        ptr: *anyopaque,
+        from: ?*std.Io.Reader,
+        at: Position,
+    ) StateMachine.RestoreError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         journal.numbers.clearRetainingCapacity();
         journal.sum = 0;
+        journal.at = at;
+        if (journal.disk) |*disk| disk.restored_count += 1;
         const reader = from orelse return;
         journal.sum = try reader.takeInt(u64, .little);
         const count = try reader.takeInt(u64, .little);
@@ -125,7 +211,18 @@ const Journal = struct {
             const number = try reader.takeInt(u64, .little);
             journal.numbers.append(gpa, number) catch return error.StateMachineFailed;
         }
+        journal.state_note() catch return error.StateMachineFailed;
     }
+};
+
+/// How an application works with its host.
+const Way = enum {
+    /// It does what is in the log.
+    behind,
+    /// It does something, and appends it then.
+    ahead,
+    /// It does what is in the log, and has that on a disk itself.
+    kept,
 };
 
 fn options_of(id: u64) host_module.Options {
@@ -165,8 +262,7 @@ const store_options: store_module.Options = .{
 /// A cluster in one task. Messages wait in a queue until the test delivers or loses them.
 const Table = struct {
     prng: std.Random.DefaultPrng,
-    /// Whether the journals do what they append before they append it.
-    ahead: bool,
+    way: Way,
     /// Whether it takes so long to write a snapshot that the log runs full meanwhile.
     slow: bool,
     tmp: testing.TmpDir,
@@ -203,6 +299,8 @@ const Table = struct {
             const index = seat.host.status.node.snapshot_index;
             if (index == seat.snapshot_index) return;
             seat.snapshot_index = index;
+            // The file has nothing of it, and `restart` finds out whether the journal has it.
+            if (seat.table.way == .kept) return;
             try seat.table.snapshots.append(gpa, try seat.snapshot_numbers());
             try seat.table.snapshots.append(gpa, try seat.restored_numbers());
         }
@@ -237,11 +335,11 @@ const Table = struct {
             try seat.host.files.open(&file, reading);
             defer reading.close();
             const reader = reading.interface();
-            try reader.discardAll(40);
-            try reader.discardAll64(try reader.takeInt(u64, .little));
+            const header: header_module.Header = try .read(reader);
+            try reader.discardAll64(header.partial_len);
             var journal: Journal = .{};
             errdefer journal.deinit();
-            try Journal.restore(&journal, reader);
+            try Journal.restore(&journal, reader, header.has);
             try testing.expect(reading.verify());
             return journal.numbers.toOwnedSlice(gpa);
         }
@@ -291,10 +389,10 @@ const Table = struct {
         return table.prng.random().int(u64);
     }
 
-    fn init(table: *Table, seed: u64, ahead: bool) !void {
+    fn init(table: *Table, seed: u64, way: Way) !void {
         table.* = .{
             .prng = .init(seed),
-            .ahead = ahead,
+            .way = way,
             .slow = seed % 5 == 1,
             .tmp = testing.tmpDir(.{}),
         };
@@ -304,7 +402,7 @@ const Table = struct {
                 .id = id,
                 .store = undefined,
                 .dir = try dir_of(&table.tmp, id),
-                .journal = .{},
+                .journal = if (way == .kept) try .init_kept() else .{},
                 .host = undefined,
                 .life = 0,
             };
@@ -317,7 +415,7 @@ const Table = struct {
         var options = options_of(seat.id);
         options.clock = .init(table);
         options.rng = .init(table);
-        options.ahead = table.ahead;
+        options.ahead = table.way == .ahead;
         seat.life += 1;
         try seat.host.init(io, gpa, &options, &configuration, .{
             .store = .init(&seat.store),
@@ -346,13 +444,17 @@ const Table = struct {
         table.snapshots.deinit(gpa);
     }
 
-    /// Kills a node and starts it again from its store.
+    /// Kills a node and starts it again from its store, and from its disk if the journal has one.
     fn restart(table: *Table, seat: *Seat) !void {
         try table.outcomes_note();
         seat.host.close();
         seat.host.deinit(gpa);
-        seat.journal.deinit();
-        seat.journal = .{};
+        if (table.way == .kept) {
+            try seat.journal.lose_power(table.prng.random());
+        } else {
+            seat.journal.deinit();
+            seat.journal = .{};
+        }
         try table.seat_start(seat);
     }
 
@@ -365,10 +467,14 @@ const Table = struct {
         const host = &table.seats[at].host;
         // It would wait, and there is no other task that could make room.
         if (host.admission() != .admitted) return;
-        const position = if (table.ahead) position: {
-            try Journal.apply(&table.seats[at].journal, record[0..len]);
-            break :position try host.append_now(record[0..len]);
-        } else try host.append(record[0..len]);
+        const position = switch (table.way) {
+            .ahead => position: {
+                try table.seats[at].journal.add(record[0..len]);
+                break :position try host.append_now(record[0..len]);
+            },
+            .behind => try host.append(record[0..len]),
+            .kept => try host.append_in(host.leadership().term, record[0..len]),
+        };
         try table.appended.append(gpa, .{
             .number = table.number_next,
             .seat = at,
@@ -476,6 +582,13 @@ const Table = struct {
         if (random.uintLessThan(u32, 20) == 0) try table.outcomes_note();
     }
 
+    /// Everybody takes a turn, and all messages arrive.
+    fn pass(table: *Table, ms: u64) !void {
+        table.now_ms_ += ms;
+        for (&table.seats) |*seat| try seat.turn();
+        while (table.queue.items.len > 0) try table.deliver();
+    }
+
     /// Without trouble from here on, until all nodes have the same.
     fn settle(table: *Table) !void {
         table.cut_off = 0;
@@ -543,16 +656,21 @@ test "host: every record is applied everywhere or nowhere, and its host knows wh
     var lost: u64 = 0;
     var reads: u64 = 0;
     var files: u64 = 0;
-    for (0..80) |seed| {
+    var restored: u64 = 0;
+    for (0..120) |seed| {
         errdefer std.log.err("seed {d}", .{seed});
         var table: Table = undefined;
-        try table.init(seed, seed % 2 == 1);
+        const way: Way = @fromBackingInt(@intCast(seed % 3));
+        try table.init(seed, way);
         defer table.deinit();
         for (0..6_000) |_| try table.step(true);
         try table.settle();
         try table.check();
         reads += table.reads_done;
         files += table.files_sent;
+        for (&table.seats) |*seat| {
+            if (seat.journal.disk) |*disk| restored += disk.restored_count;
+        }
         for (table.appended.items) |appended| switch (appended.outcome.?) {
             .done => done += 1,
             .failed => lost += 1,
@@ -563,11 +681,12 @@ test "host: every record is applied everywhere or nowhere, and its host knows wh
     try testing.expect(lost > 10);
     try testing.expect(reads > 1_000);
     try testing.expect(files > 10);
+    try testing.expect(restored > 10);
 }
 
 test "host: a leader that hears nobody answers no read and no append" {
     var table: Table = undefined;
-    try table.init(1, false);
+    try table.init(1, .behind);
     defer table.deinit();
     try table.settle();
     const leader = for (&table.seats, 0..) |*seat, at| {
@@ -604,7 +723,7 @@ test "host: a leader that hears nobody answers no read and no append" {
 
 test "host: a log that has run full makes room, though the application is ahead of it" {
     var table: Table = undefined;
-    try table.init(3, true);
+    try table.init(3, .ahead);
     defer table.deinit();
     try table.settle();
     const leader = for (&table.seats, 0..) |*seat, at| {
@@ -639,7 +758,7 @@ test "host: an application that could not append what it did starts again from t
 
 fn append_failure_run(can_say_what: bool) !void {
     var table: Table = undefined;
-    try table.init(4, true);
+    try table.init(4, .ahead);
     defer table.deinit();
     try table.settle();
     const leader = for (&table.seats, 0..) |*seat, at| {
@@ -657,7 +776,7 @@ fn append_failure_run(can_say_what: bool) !void {
         for (&table.seats) |*other| try other.turn();
         while (table.queue.items.len > 0) try table.deliver();
     }
-    try Journal.apply(&seat.journal, "87654321");
+    try seat.journal.add("87654321");
     if (can_say_what) {
         try testing.expectError(error.NotLeader, seat.host.append_now("87654321"));
     } else seat.host.append_failed();
@@ -677,7 +796,7 @@ fn append_failure_run(can_say_what: bool) !void {
         if (other.host.leads()) break other;
     } else unreachable;
     const term = now.host.status.term;
-    try Journal.apply(&now.journal, "87654321");
+    try now.journal.add("87654321");
     if (can_say_what) {
         const long: [151]u8 = @splat(1);
         try testing.expectError(error.RecordTooLong, now.host.append_now(&long));
@@ -704,6 +823,114 @@ fn append_failure_run(can_say_what: bool) !void {
     try testing.expectError(error.StateMachineFailed, other.host.turn());
 }
 
+test "host: what is appended for one term is not taken in another" {
+    var table: Table = undefined;
+    try table.init(5, .kept);
+    defer table.deinit();
+    try table.settle();
+    const leader = for (&table.seats) |*seat| {
+        if (seat.host.leads()) break seat;
+    } else unreachable;
+    const term = leader.host.leadership().term;
+    _ = try leader.host.append_in(term, "12345678");
+    try table.settle();
+    try testing.expectEqual(1, leader.journal.numbers.items.len);
+
+    // Others lead, and then this one again.
+    table.cut_off = leader.id;
+    while (leader.host.leads()) try table.pass(5);
+    try testing.expectError(error.NotLeader, leader.host.append_in(term, "12345678"));
+    while (!leader.host.leads()) {
+        table.cut_off = 0;
+        try table.settle();
+        for (&table.seats) |*seat| {
+            if (seat != leader and seat.host.leads()) table.cut_off = seat.id;
+        }
+        for (0..200) |_| if (!leader.host.leads()) try table.pass(5);
+    }
+    const now = leader.host.leadership();
+    try testing.expect(now.term.order(term) == .gt);
+    try testing.expectError(error.NotLeader, leader.host.append_in(term, "12345678"));
+    _ = try leader.host.append_in(now.term, "12345679");
+    table.cut_off = 0;
+    try table.settle();
+    try testing.expectEqual(2, leader.journal.numbers.items.len);
+}
+
+test "host: a node whose log or whose data is gone does not start" {
+    var table: Table = undefined;
+    try table.init(6, .kept);
+    defer table.deinit();
+    try table.settle();
+    const leader: usize = for (&table.seats, 0..) |*seat, at| {
+        if (seat.host.leads()) break at;
+    } else unreachable;
+    for (0..60) |_| {
+        try table.append(leader);
+        try table.settle();
+    }
+    const seat = &table.seats[0];
+    try testing.expect(seat.host.status.node.snapshot_index != .zero);
+    const options = seat.host.options;
+    var deps = seat.host.deps;
+
+    var fresh: Journal = try .init_kept();
+    defer fresh.deinit();
+    deps.application = fresh.application();
+    var host: Host = undefined;
+    const no_data = host.init(io, gpa, &options, &configuration, deps);
+    try testing.expectError(error.StateMachineSnapshotInvalid, no_data);
+
+    var store: store_module.MemoryStore = undefined;
+    try store.init(gpa, store_options);
+    defer store.deinit(gpa);
+    deps.application = seat.journal.application();
+    deps.store = .init(&store);
+    const no_log = host.init(io, gpa, &options, &configuration, deps);
+    try testing.expectError(error.LogLost, no_log);
+    try testing.expectError(error.LogLost, Host.begin(io, gpa, node_of(1), false, deps));
+}
+
+test "host: a cluster begins with what its first member has" {
+    for ([_]Way{ .behind, .ahead, .kept }) |way| {
+        var members: [2]Member = undefined;
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const alone: types.Configuration = .{
+            .voters = voters[0..1],
+            .voters_outgoing = &.{},
+            .learners = &.{},
+        };
+        try members[0].init_with(&tmp, 1, way, &alone, 40);
+        defer members[0].deinit();
+        try members[1].init_with(&tmp, 2, way, &alone, 0);
+        defer members[1].deinit();
+        for (&members) |*member| try member.start(&members);
+        var leadership = members[0].host.leadership();
+        while (!leadership.ready) {
+            leadership = try members[0].host.leadership_wait(&leadership);
+        }
+        try members_change(&members, voters[0..2]);
+        var bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &bytes, 41, .little);
+        const host = &members[0].host;
+        if (way == .ahead) {
+            Journal.enter(&members[0].journal);
+            defer Journal.leave(&members[0].journal);
+            try members[0].journal.add(&bytes);
+            _ = try host.append_now(&bytes);
+        } else _ = try host.append(&bytes);
+        try members_even(&.{ &members[0], &members[1] });
+        for (&members) |*member| {
+            try member.stop();
+            const numbers = member.journal.numbers.items;
+            try testing.expectEqual(41, numbers.len);
+            for (numbers, 1..) |number, want| try testing.expectEqual(want, number);
+        }
+        try testing.expectEqual(members[0].journal.sum, members[1].journal.sum);
+    }
+}
+
 /// An application and a transport for which a snapshot takes for ever, and that do not say so when
 /// they are cancelled.
 const Slow = struct {
@@ -713,7 +940,7 @@ const Slow = struct {
         return .{ .ptr = slow, .vtable = &.{ .apply = apply, .hold = hold, .restore = restore } };
     }
 
-    fn apply(_: *anyopaque, _: []const u8) StateMachine.ApplyError!void {}
+    fn apply(_: *anyopaque, _: []const u8, _: Position) StateMachine.ApplyError!void {}
 
     fn hold(ptr: *anyopaque) StateMachine.ApplyError!host_module.Application.Held {
         return .{ .ptr = ptr, .vtable = &.{ .write = write, .release = release } };
@@ -726,7 +953,7 @@ const Slow = struct {
 
     fn release(_: *anyopaque) void {}
 
-    fn restore(_: *anyopaque, _: ?*std.Io.Reader) StateMachine.RestoreError!void {}
+    fn restore(_: *anyopaque, _: ?*std.Io.Reader, _: Position) StateMachine.RestoreError!void {}
 
     pub fn send(_: *Slow, _: *const Message) void {}
 
@@ -783,7 +1010,13 @@ test "host: stops while a snapshot is written and one is sent" {
     {
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
-        host.errand = .{ .state = .wanted, .to = node_of(2), .file = file, .until_ms = 0 };
+        host.errand = .{
+            .state = .wanted,
+            .to = node_of(2),
+            .file = file,
+            .sent = undefined,
+            .until_ms = 0,
+        };
         host.errand_ready.signal(io);
     }
     while (slow.began.load(.monotonic) < 2) {
@@ -815,16 +1048,28 @@ const Member = struct {
     transport: tcp.Transport,
     running: ?std.Io.Future(@typeInfo(@TypeOf(Host.run)).@"fn".return_type.?),
 
-    fn init(member: *Member, tmp: *testing.TmpDir, id: u64, ahead: bool) !void {
+    fn init(member: *Member, tmp: *testing.TmpDir, id: u64, way: Way) !void {
+        return member.init_with(tmp, id, way, &configuration, 0);
+    }
+
+    /// With a journal that has `count` numbers before there is a log.
+    fn init_with(
+        member: *Member,
+        tmp: *testing.TmpDir,
+        id: u64,
+        way: Way,
+        first: *const types.Configuration,
+        count: u64,
+    ) !void {
         member.id = id;
         member.running = null;
-        member.journal = .{};
+        member.journal = if (way == .kept) try .init_kept() else .{};
         try member.store.init(gpa, store_options);
         member.dir = try dir_of(tmp, id);
         const address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         member.server = try address.listen(io, .{});
         var options = options_of(id);
-        options.ahead = ahead;
+        options.ahead = way == .ahead;
         options.raft.voters_max = members_max;
         // An entry has to hold a change of all of them.
         options.raft.message_limits.entry_bytes_max = 128;
@@ -838,13 +1083,24 @@ const Member = struct {
             .ping_ms = 100,
             .silence_ms = 500,
         });
-        try member.host.init(io, gpa, &options, &configuration, .{
+        const deps: host_module.Deps = .{
             .store = .init(&member.store),
             .transport = .init(&member.transport),
             .file_transport = .init(&member.transport),
             .dir = member.dir,
             .application = member.journal.application(),
-        });
+        };
+        for (0..count) |number| {
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, number + 1, .little);
+            try member.journal.add(&bytes);
+        }
+        if (count > 0) {
+            try member.journal.state_note();
+            // Another time it changes nothing.
+            for (0..2) |_| try Host.begin(io, gpa, node_of(id), false, deps);
+        }
+        try member.host.init(io, gpa, &options, first, deps);
     }
 
     fn start(member: *Member, members: []const Member) !void {
@@ -926,7 +1182,12 @@ const Writer = struct {
         std.mem.writeInt(u64, bytes[0..8], number, .little);
         const record = bytes[0..random.intRangeAtMost(usize, 8, bytes.len)];
         const host = &member.host;
-        if (!host.options.ahead) return host.append(record);
+        if (!host.options.ahead) {
+            if (random.boolean()) return host.append(record);
+            const leadership = host.leadership();
+            if (!leadership.ready) return error.NotLeader;
+            return host.append_in(leadership.term, record);
+        }
         while (true) {
             try host.room_wait();
             Journal.enter(&member.journal);
@@ -936,7 +1197,7 @@ const Writer = struct {
                 .wait_for_room => continue,
                 .not_leader => return error.NotLeader,
             }
-            try Journal.apply(&member.journal, record);
+            try member.journal.add(record);
             return host.append_now(record) catch |err| {
                 try writer.lost.append(gpa, number);
                 return err;
@@ -976,27 +1237,35 @@ const Writer = struct {
 };
 
 test "host: many tasks write while nodes lose the others" {
-    try writers_run(false);
+    try writers_run(.behind);
 }
 
 test "host: many tasks do things and append them, while nodes lose the others" {
-    try writers_run(true);
+    try writers_run(.ahead);
+}
+
+test "host: many tasks write to an application with a disk of its own, while nodes lose others" {
+    try writers_run(.kept);
 }
 
 test "host: a cluster takes members in and lets others go, while many tasks write" {
-    try changes_run(false);
+    try changes_run(.behind);
 }
 
 test "host: the same with an application that is ahead" {
-    try changes_run(true);
+    try changes_run(.ahead);
+}
+
+test "host: the same with an application that has a disk of its own" {
+    try changes_run(.kept);
 }
 
 /// Three nodes become five, and then three of them again, without the one that led.
-fn changes_run(ahead: bool) !void {
+fn changes_run(way: Way) !void {
     var members: [members_max]Member = undefined;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for (&members, 1..) |*member, id| try member.init(&tmp, id, ahead);
+    for (&members, 1..) |*member, id| try member.init(&tmp, id, way);
     defer for (&members) |*member| member.deinit();
     for (&members) |*member| try member.start(&members);
 
@@ -1058,11 +1327,11 @@ fn members_change(members: []Member, wanted: []const NodeId) !void {
     return error.TestMembersNotChanged;
 }
 
-fn writers_run(ahead: bool) !void {
+fn writers_run(way: Way) !void {
     var members: [nodes_count]Member = undefined;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for (&members, 1..) |*member, id| try member.init(&tmp, id, ahead);
+    for (&members, 1..) |*member, id| try member.init(&tmp, id, way);
     defer for (&members) |*member| member.deinit();
     for (&members) |*member| try member.start(&members);
 

@@ -2,10 +2,11 @@
 //! clients write. In the end all three have the same lines, among them every one that a client was
 //! told is safe, once and in order, and none that one was told is lost.
 //!
-//!     journal-kill JOURNAL ahead|behind [KILLS]
+//!     journal-kill JOURNAL ahead|behind|own-disk [KILLS]
 //!
 //! `ahead` is a journal that adds a line before it appends it (`--ahead yes`). It tells the writers
-//! which line of the journal theirs is, and that has to stay true too.
+//! which line of the journal theirs is, and that has to stay true too. `own-disk` is one that starts
+//! again from a file of its own (`--own-disk yes`).
 //!
 //! Snapshots come every 64 entries, and now and then a node stays away for so long that it can only
 //! go on from a snapshot of another one.
@@ -26,6 +27,8 @@ const snapshot_every = "64";
 const lines_away = (64 + 64 / 4 + 1) * writers_count;
 /// Longest that anything may take that has to happen.
 const patience_ms = 30_000;
+
+const Mode = enum { ahead, behind, @"own-disk" };
 
 const Node = struct {
     number: u32,
@@ -197,8 +200,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     if (args.len < 3) return error.Usage;
-    const ahead = std.mem.eql(u8, args[2], "ahead");
-    if (!ahead and !std.mem.eql(u8, args[2], "behind")) return error.Usage;
+    const mode = std.meta.stringToEnum(Mode, args[2]) orelse return error.Usage;
     const kills = if (args.len > 3) try std.fmt.parseInt(u32, args[3], 10) else 100;
     var seed: u64 = undefined;
     io.random(std.mem.asBytes(&seed));
@@ -208,7 +210,7 @@ pub fn main(init: std.process.Init) !void {
     const root = try std.fmt.allocPrint(arena, ".zig-cache/tmp/journal-{x}", .{seed});
     const cluster = try arena.create(Cluster);
     cluster.* = .{ .io = io, .gpa = init.gpa, .nodes = undefined };
-    try nodes_set(cluster, arena, args[1], ahead, root);
+    try nodes_set(cluster, arena, args[1], mode, root);
     for (&cluster.nodes) |*node| try cluster.start(node);
     defer for (&cluster.nodes) |*node| if (node.child != null) cluster.kill(node) catch {};
     errdefer std.debug.print("the logs of the nodes stay in {s}\n", .{root});
@@ -260,7 +262,7 @@ fn nodes_set(
     cluster: *Cluster,
     arena: Allocator,
     exe: []const u8,
-    ahead: bool,
+    mode: Mode,
     root: []const u8,
 ) !void {
     // Ports that are free now, and with all likelihood still are when the nodes ask for them.
@@ -295,7 +297,9 @@ fn nodes_set(
                 "--peers",
                 peers,
                 "--ahead",
-                if (ahead) "yes" else "no",
+                if (mode == .ahead) "yes" else "no",
+                "--own-disk",
+                if (mode == .@"own-disk") "yes" else "no",
                 "--snapshot-every",
                 snapshot_every,
             }),

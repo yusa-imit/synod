@@ -53,7 +53,7 @@ pub fn name_decode(bytes: []const u8) ?Name {
 }
 
 /// Who writes a file. Each writes one at a time.
-pub const Origin = enum { own, received };
+pub const Origin = enum { own, gathered, received };
 
 pub const Files = struct {
     io: Io,
@@ -132,6 +132,7 @@ fn failure(err: anyerror) Files.Error {
 fn temporary(origin: Origin) []const u8 {
     return switch (origin) {
         .own => "own.tmp",
+        .gathered => "gathered.tmp",
         .received => "received.tmp",
     };
 }

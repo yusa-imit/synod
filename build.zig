@@ -5,7 +5,7 @@
 //!   zig build            — build library + CLI
 //!   zig build test       — run all unit tests
 //!   zig build test-strata — run only those of the adapter on strata
-//!   zig build test-kill  — kill the leader of three processes 100 times, twice (-- KILLS)
+//!   zig build test-kill  — kill the leader of three processes 100 times, 3 ways (-- KILLS)
 //!   zig build examples   — build the examples into zig-out/bin
 //!   zig build bench      — run benchmarks (ReleaseFast recommended)
 //!   zig build sim        — seed sweep of the simulator (-Dseeds=N, -Dseed=S, -Dplant=NAME)
@@ -266,9 +266,9 @@ fn add_journal_steps(
             .optimize = optimize,
         }),
     });
-    const kill_step = b.step("test-kill", "Kill the leader of three processes 100 times, twice");
+    const kill_step = b.step("test-kill", "Kill the leader of three processes 100 times, 3 ways");
     var before: ?*std.Build.Step = null;
-    for ([_][]const u8{ "behind", "ahead" }) |mode| {
+    for ([_][]const u8{ "behind", "ahead", "own-disk" }) |mode| {
         const run_kill = b.addRunArtifact(kill);
         run_kill.addArtifactArg(journal);
         run_kill.addArg(mode);

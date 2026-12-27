@@ -18,6 +18,9 @@
 //! database works that way, for what a command changes is known only when it has been done. Only so
 //! `add` knows the number of the line.
 //!
+//! With `--own-disk yes` each node keeps the journal in a file of its own as well, and starts again
+//! from that. A database with more than fits into memory works that way.
+//!
 //! `--snapshot-every 64` takes a snapshot whenever 64 entries of the log can go.
 
 const std = @import("std");
@@ -27,6 +30,7 @@ const Allocator = std.mem.Allocator;
 const Host = synod.host.Host;
 const Io = std.Io;
 const NodeId = synod.types.NodeId;
+const Position = synod.host.Position;
 const StateMachine = synod.interfaces.StateMachine;
 
 const cluster_id: u64 = 0x6a6f75726e616c21;
@@ -55,15 +59,39 @@ const Journal = struct {
     count: u64 = 0,
     /// How often it has started again from a snapshot since the node runs.
     restored: u64 = 0,
+    own_disk: ?OwnDisk = null,
+
+    const vtable: synod.host.Application.VTable = .{
+        .enter = enter,
+        .leave = leave,
+        .apply = apply,
+        .hold = hold,
+        .restore = restore,
+    };
+    const vtable_own_disk: synod.host.Application.VTable = .{
+        .enter = enter,
+        .leave = leave,
+        .apply = apply,
+        .hold = hold,
+        .restore = restore,
+        .keep = .{ .has = has, .sync = sync },
+    };
 
     fn application(journal: *Journal) synod.host.Application {
-        return .{ .ptr = journal, .vtable = &.{
-            .enter = enter,
-            .leave = leave,
-            .apply = apply,
-            .hold = hold,
-            .restore = restore,
-        } };
+        const own = journal.own_disk != null;
+        return .{ .ptr = journal, .vtable = if (own) &vtable_own_disk else &vtable };
+    }
+
+    fn has(ptr: *anyopaque) Position {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        return journal.own_disk.?.at;
+    }
+
+    fn sync(ptr: *anyopaque) (StateMachine.ApplyError || Io.Cancelable)!void {
+        const journal: *Journal = @ptrCast(@alignCast(ptr));
+        journal.own_disk.?.file.sync(journal.io) catch |err| {
+            return if (err == error.Canceled) error.Canceled else error.StateMachineFailed;
+        };
     }
 
     fn enter(ptr: *anyopaque) void {
@@ -76,9 +104,12 @@ const Journal = struct {
         journal.mutex.unlock(journal.io);
     }
 
-    fn apply(ptr: *anyopaque, record: []const u8) StateMachine.ApplyError!void {
+    fn apply(ptr: *anyopaque, record: []const u8, at: Position) StateMachine.ApplyError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         journal.add(record) catch return error.StateMachineFailed;
+        const own = &(journal.own_disk orelse return);
+        own.put(journal.io, .{ .at = at, .len = record.len, .lines = 1 }, record) catch
+            return error.StateMachineFailed;
     }
 
     /// Precondition: `mutex` held.
@@ -120,7 +151,11 @@ const Journal = struct {
         return .{ .ptr = copied, .vtable = &.{ .write = Copy.write, .release = Copy.release } };
     }
 
-    fn restore(ptr: *anyopaque, from: ?*Io.Reader) StateMachine.RestoreError!void {
+    fn restore(
+        ptr: *anyopaque,
+        from: ?*Io.Reader,
+        at: Position,
+    ) StateMachine.RestoreError!void {
         const journal: *Journal = @ptrCast(@alignCast(ptr));
         journal.count = 0;
         journal.text.clearRetainingCapacity();
@@ -131,6 +166,89 @@ const Journal = struct {
         journal.text.resize(journal.gpa, @intCast(len)) catch return error.StateMachineFailed;
         try reader.readSliceAll(journal.text.items);
         journal.restored += 1;
+        const own = &(journal.own_disk orelse return);
+        own.clear(journal.io) catch return error.StateMachineFailed;
+        const head: OwnDisk.Head = .{ .at = at, .len = len, .lines = journal.count };
+        own.put(journal.io, head, journal.text.items) catch return error.StateMachineFailed;
+    }
+};
+
+/// The journal in a file of its own: pieces of it, one behind the other, each with the last record
+/// that is in it. What a crash has cut off at the end comes again from the log.
+const OwnDisk = struct {
+    file: Io.File,
+    /// The last record in the file, and where that ends.
+    at: Position = .zero,
+    size: u64 = 0,
+
+    const Head = struct {
+        at: Position,
+        /// Of the text, and how many lines there are in it. If there is one, it has no newline.
+        len: u64,
+        lines: u64,
+
+        const size = 40;
+
+        /// The last eight bytes are a checksum of the others and of the text.
+        fn encode(head: Head, text: []const u8) [size]u8 {
+            var bytes: [size]u8 = undefined;
+            const numbers = [_]u64{ @backingInt(head.at.term), head.at.end, head.len, head.lines };
+            for (numbers, 0..) |number, place| {
+                std.mem.writeInt(u64, bytes[8 * place ..][0..8], number, .little);
+            }
+            var hash = std.hash.XxHash64.init(0);
+            hash.update(bytes[0 .. size - 8]);
+            hash.update(text);
+            std.mem.writeInt(u64, bytes[size - 8 ..], hash.final(), .little);
+            return bytes;
+        }
+    };
+
+    /// Reads the file into `journal`.
+    fn open(journal: *Journal, dir: Io.Dir) !OwnDisk {
+        const io = journal.io;
+        const gpa = journal.gpa;
+        const file = try dir.createFile(io, "journal", .{ .read = true, .truncate = false });
+        errdefer file.close(io);
+        var own: OwnDisk = .{ .file = file };
+        const bytes = try dir.readFileAlloc(io, "journal", gpa, .limited(journal_bytes_max));
+        defer gpa.free(bytes);
+        while (bytes.len - own.size >= Head.size) {
+            const rest = bytes[@intCast(own.size)..];
+            const head: Head = .{
+                .at = .{
+                    .term = @fromBackingInt(std.mem.readInt(u64, rest[0..8], .little)),
+                    .end = std.mem.readInt(u64, rest[8..16], .little),
+                },
+                .len = std.mem.readInt(u64, rest[16..24], .little),
+                .lines = std.mem.readInt(u64, rest[24..32], .little),
+            };
+            if (head.len > rest.len - Head.size) break;
+            const text = rest[Head.size..][0..@intCast(head.len)];
+            if (!std.mem.eql(u8, &head.encode(text), rest[0..Head.size])) break;
+            try journal.text.appendSlice(gpa, text);
+            const has_newline = std.mem.endsWith(u8, text, "\n");
+            if (head.lines > 0 and !has_newline) try journal.text.append(gpa, '\n');
+            journal.count += head.lines;
+            own.at = head.at;
+            own.size += Head.size + head.len;
+        }
+        return own;
+    }
+
+    fn put(own: *OwnDisk, io: Io, head: Head, text: []const u8) !void {
+        std.debug.assert(head.at.order(own.at) == .gt);
+        const bytes = head.encode(text);
+        try own.file.writePositionalAll(io, &bytes, own.size);
+        try own.file.writePositionalAll(io, text, own.size + Head.size);
+        own.at = head.at;
+        own.size += Head.size + text.len;
+    }
+
+    fn clear(own: *OwnDisk, io: Io) !void {
+        try own.file.setLength(io, 0);
+        own.at = .zero;
+        own.size = 0;
     }
 };
 
@@ -141,6 +259,7 @@ const Arguments = struct {
     voters: []NodeId,
     addresses: []synod.tcp.Address,
     ahead: bool,
+    own_disk: bool,
     snapshot_every: u32,
 
     fn parse(arena: Allocator, args: []const []const u8) !Arguments {
@@ -150,6 +269,7 @@ const Arguments = struct {
         var voters: std.ArrayList(NodeId) = .empty;
         var addresses: std.ArrayList(synod.tcp.Address) = .empty;
         var ahead = false;
+        var own_disk = false;
         var snapshot_every: u32 = 2 * 1024;
         var at: usize = 1;
         while (at + 1 < args.len) : (at += 2) {
@@ -162,6 +282,8 @@ const Arguments = struct {
                 client = try .parseLiteral(value);
             } else if (std.mem.eql(u8, args[at], "--ahead")) {
                 ahead = std.mem.eql(u8, value, "yes");
+            } else if (std.mem.eql(u8, args[at], "--own-disk")) {
+                own_disk = std.mem.eql(u8, value, "yes");
             } else if (std.mem.eql(u8, args[at], "--snapshot-every")) {
                 snapshot_every = try std.fmt.parseInt(u32, value, 10);
                 if (snapshot_every == 0 or snapshot_every > log_limits.entries_max / 2) {
@@ -178,6 +300,8 @@ const Arguments = struct {
         }
         if (at != args.len or voters.items.len == 0) return error.Usage;
         if (voters.items.len > nodes_max) return error.Usage;
+        // What it had too much could not be taken back from there.
+        if (ahead and own_disk) return error.Usage;
         return .{
             .node = node orelse return error.Usage,
             .dir = dir orelse return error.Usage,
@@ -185,6 +309,7 @@ const Arguments = struct {
             .voters = voters.items,
             .addresses = addresses.items,
             .ahead = ahead,
+            .own_disk = own_disk,
             .snapshot_every = snapshot_every,
         };
     }
@@ -220,6 +345,8 @@ pub fn main(init: std.process.Init) !void {
     defer log_dir.close(io);
     var snapshots_dir = try dir.createDirPathOpen(io, "snapshots", iterate);
     defer snapshots_dir.close(io);
+    if (arguments.own_disk) node.journal.own_disk = try .open(&node.journal, dir);
+    defer if (node.journal.own_disk) |own| own.file.close(io);
     try node.log.open(io, gpa, log_dir, .{
         .limits = log_limits,
         .sync_policy = .full_fsync,

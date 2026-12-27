@@ -55,6 +55,13 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `host.Application.Keep` is for an application that keeps its data on a disk itself, as silica does.
+  A snapshot of it is a few bytes, a node starts again from what the application has, and all of the
+  data is only written for a node that has fallen behind the log
+  (`docs/adr/0014-application-with-a-disk.md`). `apply` and `restore` of every application get the
+  position of the last record as one more argument.
+- `Host.append_in` takes a record only if this node has led since a given term.
+- `Host.begin` begins the log of a new cluster with the data that its first member has already.
 - `zig build sim -Dlike=zoltraak` sweeps with the settings with which zoltraak runs synod: its
   timeouts, windows and parts of the log, long entries and short ones. CI and the nightly run do.
 - `Options.ahead` of the host is for an application that does something first and appends what it has

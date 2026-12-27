@@ -1,5 +1,5 @@
 //! synod.host — Runs a node of a cluster in a task of its own, for a whole program (ADR-012,
-//! ADR-013).
+//! ADR-013, ADR-014).
 //!
 //!     var host: synod.host.Host = undefined;
 //!     try host.init(io, gpa, &options, &configuration, deps);
@@ -37,6 +37,9 @@
 //! If a later leader does not have what was appended, the host makes the application start again
 //! from the last snapshot and the log.
 //!
+//! An application that keeps its data on a disk itself says so with `Application.Keep`. Then a
+//! snapshot is a few bytes, and the data is only sent to a node that has fallen behind the log.
+//!
 //! An error of the store, of a file or of the application ends `run`, and every call after that is
 //! `HostStopped`. The node must not go on with what it may have failed to write.
 //!
@@ -49,6 +52,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const driver_module = @import("driver.zig");
 const files_module = @import("host/files.zig");
+const header_module = @import("host/header.zig");
 const interfaces = @import("interfaces.zig");
 const machine_module = @import("host/machine.zig");
 const members_module = @import("host/members.zig");
@@ -61,6 +65,7 @@ const waiting = @import("host/waiting.zig");
 const Configuration = types.Configuration;
 const Driver = driver_module.Driver;
 const Files = files_module.Files;
+const Header = header_module.Header;
 const LogStore = interfaces.LogStore;
 const Machine = machine_module.Machine;
 const Message = types.Message;
@@ -76,7 +81,7 @@ pub const Application = machine_module.Application;
 pub const snapshot_bytes = files_module.name_size;
 
 /// Where a record ends in the stream of its term.
-pub const Position = struct { term: Term, end: u64 };
+pub const Position = header_module.Position;
 
 pub const Options = struct {
     raft: raft.Config,
@@ -167,6 +172,8 @@ pub const Host = struct {
     writing: *files_module.Writing,
     reading: *files_module.Reading,
     receiving: *files_module.Writing,
+    /// Of the task that sends them, if the application keeps its state on a disk itself.
+    gathering: ?*files_module.Writing,
 
     /// Of everything below. Never held while the driver runs.
     mutex: Io.Mutex,
@@ -209,6 +216,8 @@ pub const Host = struct {
     read_next: u64,
     change: ?*Change,
     errand: Errand,
+    /// The last file with all of the state that was made for another node, if there is one.
+    whole: ?SnapshotFile,
     /// The last file that another node has sent, or is sending if `receiving_now`. The message that
     /// it belongs to comes after it.
     received: ?SnapshotFile,
@@ -219,22 +228,49 @@ pub const Host = struct {
         /// `wanted` has yet to be held, and `held` to be written. `useless`: the application had
         /// gone on by then, or has abandoned it. Of `mutex`, like `end`.
         state: enum { none, wanted, held, writing, written, useless, failed },
-        held: Application.Held,
+        /// Null if the application only has to see to it that it is on its own disk.
+        held: ?Application.Held,
         /// How much of the stream of `term` it has. Not known while it is `wanted`.
         term: Term,
         end: u64,
         index: u64,
         header: std.ArrayList(u8),
         name: SnapshotFile,
+
+        const nothing: Job = .{
+            .state = .none,
+            .held = null,
+            .term = .zero,
+            .end = 0,
+            .index = 0,
+            .header = .empty,
+            .name = undefined,
+        };
+
+        fn release(job: *Job) void {
+            if (job.held) |held| held.vtable.release(held.ptr);
+            job.held = null;
+        }
     };
 
     /// A snapshot on its way to another node.
     const Errand = struct {
         state: enum { none, wanted, sending, delivered },
         to: NodeId,
+        /// The one in the node's log.
         file: SnapshotFile,
+        /// What the other node was sent. The state is in it.
+        sent: SnapshotFile,
         /// A delivered one is forgotten then. The node has long asked for the message to be sent.
         until_ms: u64,
+
+        const nothing: Errand = .{
+            .state = .none,
+            .to = .none,
+            .file = undefined,
+            .sent = undefined,
+            .until_ms = 0,
+        };
     };
 
     /// The time and the chances of `io`.
@@ -258,6 +294,10 @@ pub const Host = struct {
         waiter: Waiter,
     };
 
+    /// `LogLost`: the application keeps what records have led to, but there is no log. Whatever
+    /// this node has promised to the others is forgotten, so it must not go on under its number.
+    pub const InitError = Driver.InitError || error{LogLost};
+
     /// Starts from what the store and its snapshot say, or from `configuration` if they say
     /// nothing. `host` must stay where it is until `deinit`.
     pub fn init(
@@ -267,7 +307,7 @@ pub const Host = struct {
         options: *const Options,
         configuration: *const Configuration,
         deps: Deps,
-    ) Driver.InitError!void {
+    ) InitError!void {
         assert(options.record_bytes_max > 0);
         assert(options.raft.message_limits.snapshot_bytes_max >= snapshot_bytes);
         if (options.ahead) assert(has_room_for_ahead(options));
@@ -277,10 +317,14 @@ pub const Host = struct {
         errdefer gpa.destroy(reading);
         const receiving = try gpa.create(files_module.Writing);
         errdefer gpa.destroy(receiving);
+        const keep = deps.application.vtable.keep;
+        const gathering = if (keep != null) try gpa.create(files_module.Writing) else null;
+        errdefer if (gathering) |some| gpa.destroy(some);
         host.* = blank(io, gpa, options, deps);
         host.writing = writing;
         host.reading = reading;
         host.receiving = receiving;
+        host.gathering = gathering;
         try host.machine.init(
             gpa,
             deps.application,
@@ -293,6 +337,9 @@ pub const Host = struct {
             options.record_bytes_max,
         );
         errdefer host.machine.deinit(gpa);
+        if (host.machine.have.order(.zero) == .gt and try is_blank(deps.store)) {
+            return error.LogLost;
+        }
         try host.driver.init(io, gpa, options.raft, .{
             .tick_ms = options.tick_ms,
             .ticks_per_poll_max = options.raft.election_ticks,
@@ -306,6 +353,79 @@ pub const Host = struct {
         host.status.node = host.driver.node.status();
         host.members_publish();
         host.files_tidy();
+    }
+
+    pub const BeginError = Files.Error || LogStore.ReadError || LogStore.WriteError ||
+        Application.Held.WriteError || error{ LogLost, OutOfMemory };
+
+    /// For an application that has something already when its cluster begins. The log of this node,
+    /// `self`, begins with a snapshot of that, and so all nodes that come into the cluster later
+    /// get it. The others must not begin a cluster of their own meanwhile: this one is the only
+    /// member at first (`members_want`), and theirs is a configuration of only `self`.
+    ///
+    /// Before `init`, which restores the application from that snapshot. It does nothing if the log
+    /// has something, so it may be called at every start. `LogLost`: the application has records of
+    /// a log that is not here.
+    pub fn begin(io: Io, gpa: Allocator, self: NodeId, sync: bool, deps: Deps) BeginError!void {
+        const store = deps.store;
+        if (store.last_index() != .zero) return;
+        if (try store.load_snapshot() != null) return;
+        const application = deps.application;
+        const first: Position = .{ .term = begun_term, .end = 0 };
+        const held = held: {
+            application.enter();
+            defer application.leave();
+            if (application.vtable.keep) |keep| {
+                if (keep.has(application.ptr).order(.zero) != .eq) return error.LogLost;
+            }
+            break :held try application.vtable.hold(application.ptr);
+        };
+        defer held.vtable.release(held.ptr);
+        const header: Header = .{
+            .index = 1,
+            .term = first.term,
+            .ended = 0,
+            .partial_len = 0,
+            .last = first,
+            .has = first,
+            .is_whole = true,
+        };
+        const files: Files = .{ .io = io, .dir = deps.dir, .sync = sync };
+        const writing = try gpa.create(files_module.Writing);
+        defer gpa.destroy(writing);
+        try files.create(.own, writing);
+        {
+            errdefer writing.discard();
+            try writing.interface().writeAll(&header.encode());
+            try held.vtable.write(held.ptr, writing.interface());
+        }
+        const name = files_module.name_encode(&try writing.commit(header.index));
+        // A snapshot of a term that the node does not know of would be refused after a crash.
+        const hard_state = try store.load_hard_state();
+        if (hard_state.term.order(first.term) == .lt) {
+            const promised: types.HardState = .{
+                .term = first.term,
+                .vote = .none,
+                .commit_index = .zero,
+            };
+            try store.save_hard_state(&promised);
+            try store.sync();
+        }
+        try store.save_snapshot(
+            &.{ .index = @fromBackingInt(header.index), .term = first.term, .data = &name },
+            &.{ .voters = &.{self}, .voters_outgoing = &.{}, .learners = &.{} },
+        );
+        try store.sync();
+    }
+
+    /// Of the snapshot that a log may begin with. Nobody has led in it.
+    const begun_term: Term = @fromBackingInt(1);
+
+    fn is_blank(store: LogStore) LogStore.ReadError!bool {
+        if (store.last_index() != .zero) return false;
+        if (try store.load_snapshot() != null) return false;
+        const hard_state = try store.load_hard_state();
+        return hard_state.term == .zero;
     }
 
     /// A host that has done nothing yet, without what `init` makes.
@@ -325,21 +445,14 @@ pub const Host = struct {
             .proposed = 0,
             .read_last = 0,
             .read_full = false,
-            .job = .{
-                .state = .none,
-                .held = undefined,
-                .term = .zero,
-                .end = 0,
-                .index = 0,
-                .header = .empty,
-                .name = undefined,
-            },
+            .job = .nothing,
             .job_waits = false,
             .members = .{},
             .helpers = .init,
             .writing = undefined,
             .reading = undefined,
             .receiving = undefined,
+            .gathering = null,
             .mutex = .init,
             .work = .init,
             .room = .init,
@@ -371,7 +484,8 @@ pub const Host = struct {
             .reads = .{},
             .read_next = 1,
             .change = null,
-            .errand = .{ .state = .none, .to = .none, .file = undefined, .until_ms = 0 },
+            .errand = .nothing,
+            .whole = null,
             .received = null,
             .receiving_now = false,
         };
@@ -408,6 +522,7 @@ pub const Host = struct {
         gpa.destroy(host.writing);
         gpa.destroy(host.reading);
         gpa.destroy(host.receiving);
+        if (host.gathering) |some| gpa.destroy(some);
         host.* = undefined;
     }
 
@@ -526,6 +641,19 @@ pub const Host = struct {
     /// means that this is not in the log and will be undone. For that a leader has to resign, so
     /// the length of a record should be known before.
     pub fn append_now(host: *Host, record: []const u8) AppendNowError!Position {
+        return host.append_unless(null, record);
+    }
+
+    /// As `append_now`, but only if this node has led since `term`: `leadership().term`, seen with
+    /// `ready` before the application began with what `record` says. Then all that has been applied
+    /// since is of this node itself. If another node has led in between, `record` may rest on what
+    /// is not so any more, and it is `NotLeader`.
+    pub fn append_in(host: *Host, term: Term, record: []const u8) AppendNowError!Position {
+        assert(term != .zero);
+        return host.append_unless(term, record);
+    }
+
+    fn append_unless(host: *Host, term: ?Term, record: []const u8) AppendNowError!Position {
         const io = host.io;
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
@@ -533,6 +661,7 @@ pub const Host = struct {
         if (record.len > host.options.record_bytes_max) return error.RecordTooLong;
         if (host.phase != .running) return error.HostStopped;
         if (!host.status.ready or host.astray) return error.NotLeader;
+        if (term) |some| if (some != host.status.term) return error.NotLeader;
         return host.put(record);
     }
 
@@ -1107,7 +1236,7 @@ pub const Host = struct {
         defer host.mutex.unlock(io);
         host.phase = .stopped;
         host.append_end();
-        if (host.job.state == .held) host.job.held.vtable.release(host.job.held.ptr);
+        if (host.job.state == .held) host.job.release();
         if (host.job.state == .held or host.job.state == .wanted) host.job.state = .failed;
         host.leadership_changed.broadcast(io);
         for ([_]*waiting.List{ &host.messages, &host.positions, &host.reads }) |list| {
@@ -1166,7 +1295,8 @@ pub const Host = struct {
         job.index = @backingInt(awaited.index);
         // Holding a large state takes its time, and a leader has to be heard meanwhile. If its
         // application is ahead, the task that writes the snapshot can hold it as well.
-        if (end != null) job.held = host.machine.hold() catch
+        const is_kept = host.deps.application.vtable.keep != null;
+        if (end != null and !is_kept) job.held = host.machine.hold() catch
             return host.fail(error.StateMachineFailed);
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
@@ -1229,7 +1359,7 @@ pub const Host = struct {
             return;
         };
         job.end = end.?;
-        Machine.header_end_set(job.header.items, job.end);
+        Header.has_set(job.header.items[0..Header.size], .{ .term = job.term, .end = job.end });
         job.state = .held;
     }
 
@@ -1246,7 +1376,7 @@ pub const Host = struct {
             job.state = .writing;
         }
         const result = host.snapshot_file();
-        job.held.vtable.release(job.held.ptr);
+        job.release();
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         job.state = .failed;
@@ -1264,13 +1394,15 @@ pub const Host = struct {
     }
 
     fn snapshot_file(host: *Host) !SnapshotFile {
-        const held = host.job.held;
+        const application = host.deps.application;
+        // The log may lose the entries up to there when the file has its name.
+        if (application.vtable.keep) |keep| try keep.sync(application.ptr);
         try host.files.create(.own, host.writing);
         {
             errdefer host.writing.discard();
             const writer = host.writing.interface();
             try writer.writeAll(host.job.header.items);
-            try held.vtable.write(held.ptr, writer);
+            if (host.job.held) |held| try held.vtable.write(held.ptr, writer);
         }
         return host.writing.commit(host.job.index);
     }
@@ -1310,26 +1442,34 @@ pub const Host = struct {
 
     /// Deletes the files that nobody needs any more.
     fn files_tidy(host: *Host) void {
-        const received = received: {
-            host.mutex.lockUncancelable(host.io);
-            defer host.mutex.unlock(host.io);
-            break :received host.received;
-        };
         // If the store cannot say what it has, its next call stops the node.
         const found = host.deps.store.load_snapshot() catch return;
         const current = if (found) |some| files_module.name_decode(some.snapshot.data) else null;
-        host.files.keep(&.{ current, received });
+        const received, const whole = names: {
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            if (host.whole) |some| {
+                if (current == null or current.?.index != some.index) host.whole = null;
+            }
+            break :names .{ host.received, host.whole };
+        };
+        host.files.keep(&.{ current, received, whole });
     }
 
-    /// The driver's `Transport`. A snapshot goes out when its file has arrived before it.
+    /// The driver's `Transport`. A snapshot goes out when its file has arrived before it, and with
+    /// the name of the file that was sent.
     pub fn send(host: *Host, message: *const Message) void {
-        if (message.* == .install_snapshot and !host.errand_done(message)) return;
-        host.deps.transport.send(message);
+        if (message.* != .install_snapshot) return host.deps.transport.send(message);
+        const file = host.errand_done(message) orelse return;
+        const name = files_module.name_encode(&file);
+        var named = message.*;
+        named.install_snapshot.snapshot.data = &name;
+        host.deps.transport.send(&named);
     }
 
-    /// Whether the node has the file that `message` names. If not, and no other is being sent, a
-    /// task begins to. The node tries again after a while.
-    fn errand_done(host: *Host, message: *const Message) bool {
+    /// The file that the node has for `message`. Null if it has none yet: then, if no other is
+    /// being sent, a task begins to. The node tries again after a while.
+    fn errand_done(host: *Host, message: *const Message) ?SnapshotFile {
         const file = files_module.name_decode(message.install_snapshot.snapshot.data).?;
         const to = message.header().to;
         const errand = &host.errand;
@@ -1338,17 +1478,17 @@ pub const Host = struct {
         defer host.mutex.unlock(host.io);
         switch (errand.state) {
             .none => {},
-            .wanted, .sending => return false,
+            .wanted, .sending => return null,
             .delivered => {
                 const same = errand.to == to and std.meta.eql(errand.file, file);
-                if (!same and now_ms < errand.until_ms) return false;
+                if (!same and now_ms < errand.until_ms) return null;
                 errand.state = .none;
-                if (same) return true;
+                if (same) return errand.sent;
             },
         }
-        errand.* = .{ .state = .wanted, .to = to, .file = file, .until_ms = 0 };
+        errand.* = .{ .state = .wanted, .to = to, .file = file, .sent = file, .until_ms = 0 };
         host.errand_ready.signal(host.io);
-        return false;
+        return null;
     }
 
     /// Whether some node is being sent a snapshot, or has just been.
@@ -1394,7 +1534,7 @@ pub const Host = struct {
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         errand.state = .none;
-        result catch |err| switch (err) {
+        errand.sent = result catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             // The node will ask for it again.
             else => return true,
@@ -1404,10 +1544,54 @@ pub const Host = struct {
         return true;
     }
 
-    fn file_send(host: *Host, to: NodeId, file: *const SnapshotFile) !void {
+    fn file_send(host: *Host, to: NodeId, file: *const SnapshotFile) !SnapshotFile {
+        const is_kept = host.deps.application.vtable.keep != null;
+        const whole = if (is_kept) try host.file_whole(file) else file.*;
+        try host.files.open(&whole, host.reading);
+        defer host.reading.close();
+        try host.deps.file_transport.send(to, &whole, host.reading.interface());
+        return whole;
+    }
+
+    /// A file for the same index as `file` that has the state, which the application has on its own
+    /// disk, in it.
+    fn file_whole(host: *Host, file: *const SnapshotFile) !SnapshotFile {
         try host.files.open(file, host.reading);
         defer host.reading.close();
-        try host.deps.file_transport.send(to, file, host.reading.interface());
+        const reader = host.reading.interface();
+        var header: Header = try .read(reader);
+        // It came from another node.
+        if (header.is_whole) return file.*;
+        {
+            host.mutex.lockUncancelable(host.io);
+            defer host.mutex.unlock(host.io);
+            if (host.whole) |*whole| {
+                if (whole.index == file.index and host.files.has(whole)) return whole.*;
+            }
+        }
+        const application = host.deps.application;
+        const held = held: {
+            application.enter();
+            defer application.leave();
+            header.has = application.vtable.keep.?.has(application.ptr);
+            break :held try application.vtable.hold(application.ptr);
+        };
+        defer held.vtable.release(held.ptr);
+        header.is_whole = true;
+        const writing = host.gathering.?;
+        try host.files.create(.gathered, writing);
+        {
+            errdefer writing.discard();
+            const writer = writing.interface();
+            try writer.writeAll(&header.encode());
+            try reader.streamExact64(writer, header.partial_len);
+            try held.vtable.write(held.ptr, writer);
+        }
+        const whole = try writing.commit(file.index);
+        host.mutex.lockUncancelable(host.io);
+        defer host.mutex.unlock(host.io);
+        host.whole = whole;
+        return whole;
     }
 
     /// Whether `message` brings a snapshot that this node would have to load, and has no file of.
@@ -1470,5 +1654,6 @@ pub const Host = struct {
 test {
     _ = @import("host_test.zig");
     _ = @import("host/files.zig");
+    _ = @import("host/header.zig");
     _ = @import("host/members.zig");
 }
