@@ -146,9 +146,10 @@ fn first_write(io: Io, dir: Io.Dir, text: []const u8) !void {
 
 /// What the group knows of one of its servers.
 pub const Membership = enum {
-    /// It has a vote.
+    /// It has a vote, and the group can go on with it in the place of another one.
     voter,
-    /// It gets the data, and has no vote before it has caught up.
+    /// It gets the data, and becomes a voter when it has caught up. That takes the majority of
+    /// those that were there before: until it is one, none of them can go for its sake.
     joining,
     /// The others are about to do without it.
     leaving,
@@ -284,7 +285,7 @@ pub const Group = struct {
         var buffer: host_module.MembersBuffer = undefined;
         const now = group.host.members_now(&buffer);
         const id = node_id(node.id);
-        const is_voter = std.mem.findScalar(NodeId, now.configuration.voters, id) != null;
+        const is_voter = std.mem.findScalar(NodeId, now.voters_settled, id) != null;
         return if (is_voter) .voter else .joining;
     }
 

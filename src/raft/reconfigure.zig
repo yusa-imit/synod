@@ -200,6 +200,23 @@ pub fn may_campaign(node: *Node) bool {
     return election.is_voter(committed.voters, committed.voters_outgoing, id);
 }
 
+/// The voters that do not depend on a change that is under way, as far as this node knows. While
+/// a joint configuration holds, the group needs a majority of its old voters too: a new one is no
+/// help yet if one of them is gone. So it is among these only when the leave_joint is committed.
+pub fn voters_settled(node: *Node, buffer: *[types.voters_max]NodeId) []const NodeId {
+    const commit = node.commit_index;
+    const is_committed = node.configuration_index.order(commit) != .gt;
+    const sets = if (is_committed) node.configuration else configuration_at(node, commit);
+    const is_joint = sets.voters_outgoing.len > 0;
+    var count: usize = 0;
+    for (sets.voters) |id| {
+        if (is_joint and !election.contains(sets.voters_outgoing, id)) continue;
+        buffer[count] = id;
+        count += 1;
+    }
+    return buffer[0..count];
+}
+
 /// Returns the first violated configuration invariant.
 pub fn check_invariants(node: *const Node) InvariantError!void {
     node.configuration.validate() catch return error.InvariantConfigurationInvalid;

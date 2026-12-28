@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- `host.MembersNow.voters_settled` and `raft.Node.voters_settled`: the voters that do not depend on a
+  change that is under way.
+
+### Fixed
+
+- `group.Group.membership_of` says `voter` for a new server only when its change is over. It said so
+  while a majority of the old servers was still needed: whoever stopped one of two old servers then had
+  two servers that could not elect a leader.
+
 ## [0.6.0] - 2026-12-27
 
 synod can run a program on several machines now: it has a network, a disk, and a host that runs a node

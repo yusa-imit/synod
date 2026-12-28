@@ -38,10 +38,12 @@ const Server = struct {
     group: Group,
     /// Of `group`.
     mutex: std.Io.Mutex,
+    is_running: bool,
     running: std.Io.Future(@typeInfo(@TypeOf(Host.run)).@"fn".return_type.?),
 
     fn listen(server: *Server, id: u32) !void {
         server.id = id;
+        server.is_running = false;
         server.tmp = testing.tmpDir(.{ .iterate = true });
         errdefer server.tmp.cleanup();
         server.files = try server.tmp.dir.createDirPathOpen(io, "files", .{
@@ -93,6 +95,7 @@ const Server = struct {
         group.tell_host();
         server.running = try io.concurrent(Host.run, .{&server.host});
         try server.transport.start(&server.listener, server.host.receiver());
+        server.is_running = true;
     }
 
     fn make_host(server: *Server) !void {
@@ -134,6 +137,8 @@ const Server = struct {
     }
 
     fn stop(server: *Server) void {
+        if (!server.is_running) return;
+        server.is_running = false;
         server.transport.stop();
         server.host.stop();
         server.running.await(io) catch {};
@@ -232,7 +237,7 @@ const Server = struct {
 fn leader_wait(servers: []Server) !*Server {
     const start_ms = socket.now_ms(io);
     while (socket.now_ms(io) - start_ms < 20_000) : (try socket.timeout_of(5).sleep(io)) {
-        for (servers) |*server| if (server.host.leads()) return server;
+        for (servers) |*server| if (server.is_running and server.host.leads()) return server;
     }
     return error.TestNoLeader;
 }
@@ -308,6 +313,10 @@ test "group: servers come and go, the one that leads too" {
     try testing.expectEqual(leader.id, servers[3].group.leader().?.id);
     var buffer: group_module.OthersBuffer = undefined;
     for (leader.group.others(&buffer)) |*other| try testing.expect(other.is_there);
+
+    // All three are voters, so any two are enough.
+    leader.stop();
+    _ = try leader_wait(&servers);
 }
 
 fn refusals_check(leader: *Server, servers: []Server) !void {
