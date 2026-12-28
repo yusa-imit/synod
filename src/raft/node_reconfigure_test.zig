@@ -223,6 +223,30 @@ test "reconfigure: leave_joint commits on a 5-voter majority and a new change is
     try testing.expectEqual(idx(4), rig.node.status().configuration_index);
 }
 
+test "reconfigure: a new voter counts as one when the group no longer needs the old majority" {
+    var rig: Rig = undefined;
+    try leader3(&rig, cfg);
+    defer rig.deinit(testing.allocator);
+    var buffer: [types.voters_max]NodeId = undefined;
+    try testing.expectEqualSlices(NodeId, &ids3, rig.node.voters_settled(&buffer));
+
+    const target = conf_of(&ids4, &.{}, &.{});
+    const effects = try propose_change(&rig, &target);
+    try testing.expectEqualSlices(NodeId, &ids4, rig.node.configuration_current().voters);
+    try testing.expectEqualSlices(NodeId, &ids3, rig.node.voters_settled(&buffer));
+    // With enter_joint committed, 1 and 4 still elect nobody without 2 or 3. The leave_joint that
+    // ends it is known here alone.
+    _ = try accept_each(&rig, effects, &.{ 2, 4 });
+    try testing.expectEqual(idx(2), rig.node.status().commit_index);
+    try testing.expectEqual(0, rig.node.configuration_current().voters_outgoing.len);
+    try testing.expectEqualSlices(NodeId, &ids3, rig.node.voters_settled(&buffer));
+
+    var trace: Trace = .{};
+    try drive(&rig, &.{ 2, 4 }, 6, &trace);
+    try testing.expectEqual(idx(3), rig.node.status().commit_index);
+    try testing.expectEqualSlices(NodeId, &ids4, rig.node.voters_settled(&buffer));
+}
+
 // ---- shrink 5 -> 3 with the leader removed -------------------------------------------------
 
 test "reconfigure: shrinking 5 to 3 without the leader keeps it leading through the joint phase" {

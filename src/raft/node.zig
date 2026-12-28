@@ -328,6 +328,11 @@ pub const Node = struct {
         return node.configuration;
     }
 
+    /// The voters that do not depend on a change that is under way (`reconfigure.voters_settled`).
+    pub fn voters_settled(node: *Node, buffer: *[types.voters_max]NodeId) []const NodeId {
+        return reconfigure.voters_settled(node, buffer);
+    }
+
     /// Borrowed until the next `step()`.
     pub fn entries(node: *const Node) []const Entry {
         assert(node.log.count <= node.log.entries.len);

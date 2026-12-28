@@ -99,8 +99,8 @@ pub const Options = struct {
     rng: ?interfaces.Rng = null,
 };
 
-/// Room for the numbers of a configuration.
-pub const MembersBuffer = [raft.membership.conf_ids_max]NodeId;
+/// Room for the numbers of a configuration, and for those of its settled voters.
+pub const MembersBuffer = [raft.membership.conf_ids_max + types.voters_max]NodeId;
 
 /// The nodes of the cluster, as far as this node knows.
 pub const MembersNow = struct {
@@ -108,6 +108,9 @@ pub const MembersNow = struct {
     configuration: Configuration,
     /// Whether no change is under way.
     is_settled: bool,
+    /// The voters that do not depend on a change that is under way. A new one is not among them
+    /// before the cluster can go on with it in the place of an old one.
+    voters_settled: []const NodeId,
 };
 
 pub const Deps = struct {
@@ -191,9 +194,9 @@ pub const Host = struct {
     /// While this node leads: how far the others are.
     peers: [raft.peers_max]raft.Peer,
     peers_len: usize,
-    /// The voters, the outgoing ones and the learners, one after the other.
+    /// The voters, the outgoing ones, the learners and the settled voters, one after the other.
     member_ids: MembersBuffer,
-    members_len: struct { voters: usize, outgoing: usize, learners: usize },
+    members_len: struct { voters: usize, outgoing: usize, learners: usize, settled: usize },
     /// What `members_want` was told, until `run` has taken it.
     wanted: [types.voters_max]NodeId,
     wanted_len: usize,
@@ -463,7 +466,7 @@ pub const Host = struct {
             .peers = undefined,
             .peers_len = 0,
             .member_ids = undefined,
-            .members_len = .{ .voters = 0, .outgoing = 0, .learners = 0 },
+            .members_len = .{ .voters = 0, .outgoing = 0, .learners = 0, .settled = 0 },
             .wanted = undefined,
             .wanted_len = 0,
             .status = .{
@@ -836,6 +839,7 @@ pub const Host = struct {
             },
             .is_settled = len.outgoing == 0 and
                 node.configuration_index.order(node.commit_index) != .gt,
+            .voters_settled = buffer[learners_at + len.learners ..][0..len.settled],
         };
     }
 
@@ -1192,10 +1196,14 @@ pub const Host = struct {
             @memcpy(host.member_ids[at..][0..nodes.len], nodes);
             at += nodes.len;
         }
+        var voters_buffer: [types.voters_max]NodeId = undefined;
+        const voters = host.driver.node.voters_settled(&voters_buffer);
+        @memcpy(host.member_ids[at..][0..voters.len], voters);
         host.members_len = .{
             .voters = current.voters.len,
             .outgoing = current.voters_outgoing.len,
             .learners = current.learners.len,
+            .settled = voters.len,
         };
     }
 
