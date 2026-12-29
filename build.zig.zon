@@ -8,7 +8,7 @@
     .dependencies = .{
         .strata = .{
             // The commit of its release v0.7.0
-            .url = "https://github.com/yusa-imit/strata/archive/e3cd8f0cc7626d0393a13947edfd037847b072a8.tar.gz",
+            .url = "https://github.com/yusa-imit/strata/archive/refs/tags/v0.7.0.tar.gz",
             .hash = "strata-0.7.0-eginAcxUIACL0midq_uFuDzyomIpiY0bccnL0YGIYAZy",
             .lazy = true,
         },
