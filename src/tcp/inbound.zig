@@ -1,8 +1,8 @@
 //! synod.tcp.inbound — A connection on which another node sends messages here (ADR-011).
 //!
-//! A task reads what comes, takes the messages out of it and gives them to the `Receiver`, one
-//! after the other. While the receiver is busy nothing is read, so a sender that is too fast fills
-//! its own buffers and not those of this node.
+//! A task reads what comes, takes the messages out of it and gives them to the `Receiver`, all that
+//! have come together. While the receiver is busy nothing is read, so a sender that is too fast
+//! fills its own buffers and not those of this node.
 //!
 //! What comes is not to be trusted. Whatever is not a frame, or not of the node that the connection
 //! was made by, ends the connection and nothing else. That node makes a new one.
@@ -33,7 +33,7 @@ pub const Receiver = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
-        receive: *const fn (*anyopaque, Io, *const Message) Io.Cancelable!void,
+        receive: *const fn (*anyopaque, Io, []const Message) Io.Cancelable!void,
         /// Whether the file is not here yet. Null for a program that takes no files.
         file_wanted: ?*const fn (*anyopaque, *const SnapshotFile) bool = null,
         /// Reads all of the file and returns when it is on the disk. The reader ends with it.
@@ -47,11 +47,13 @@ pub const Receiver = struct {
 
     pub const FileError = error{FileRefused} || Io.Cancelable;
 
-    /// `message` and all that it points to are borrowed for this call. Each connection has a task
-    /// that calls this, so it is called for several nodes at the same time, and in order for each.
-    /// It may take its time. Sender, receiver and form have been checked, and nothing else.
-    pub fn receive(self: Receiver, io: Io, message: *const Message) Io.Cancelable!void {
-        return self.vtable.receive(self.ptr, io, message);
+    /// One message or more, from one node and in the order in which it has sent them. They and all
+    /// that they point to are borrowed for this call. Each connection has a task that calls this,
+    /// so it is called for several nodes at the same time, and in order for each. It may take its
+    /// time. Sender, receiver and form have been checked, and nothing else.
+    pub fn receive(self: Receiver, io: Io, messages: []const Message) Io.Cancelable!void {
+        assert(messages.len > 0);
+        return self.vtable.receive(self.ptr, io, messages);
     }
 };
 
@@ -61,6 +63,11 @@ pub const Settings = struct {
     limits: Message.Limits,
     silence_ms: u32,
 };
+
+/// Most messages that are given to the receiver at once.
+const messages_max = 64;
+/// Room for the entries of so many messages that have as many as a message may have. Most have one.
+const messages_full_max = 8;
 
 pub const Inbound = struct {
     guard: Guard,
@@ -81,7 +88,7 @@ pub const Inbound = struct {
         assert(buffer_len >= wire.frame_bytes_max(limits));
         const buffer = try gpa.alloc(u8, buffer_len);
         errdefer gpa.free(buffer);
-        const entries = try gpa.alloc(Entry, limits.entries_max);
+        const entries = try gpa.alloc(Entry, messages_full_max * limits.entries_max);
         inbound.* = .{
             .guard = .{},
             .used = false,
@@ -154,12 +161,11 @@ pub const Inbound = struct {
             end += try socket.read_some(io, stream, inbound.buffer[end..]);
             var needed: usize = link_module.ping.len;
             while (try inbound.next_size(start, end, settings.limits, &needed)) |size| {
-                const bytes = inbound.buffer[start..][0..size];
-                start += size;
                 if (size == link_module.ping.len) {
+                    start += size;
                     try socket.write_all(io, stream, &.{1}, &inbound.guard, settings.silence_ms);
                 } else {
-                    try inbound.deliver(io, bytes, settings, receiver);
+                    start = try inbound.deliver(io, start, end, settings, receiver);
                 }
             }
             if (start == end) {
@@ -194,21 +200,64 @@ pub const Inbound = struct {
         return size;
     }
 
+    /// Gives the receiver the messages from `start` on that are here, as many as there is room for.
+    /// Returns where the last of them ends. Precondition: there is one.
     fn deliver(
         inbound: *Inbound,
         io: Io,
-        frame: []const u8,
+        start: usize,
+        end: usize,
         settings: *const Settings,
         receiver: Receiver,
-    ) socket.Error!void {
-        var scratch: wire.Scratch = .{ .entries = inbound.entries, .nodes = undefined };
-        const message = wire.decode(frame, &scratch) catch return error.ConnectionLost;
+    ) socket.Error!usize {
+        const entries_max = settings.limits.entries_max;
+        var messages: [messages_max]Message = undefined;
+        var count: usize = 0;
+        var entries_count: usize = 0;
+        // Only a message with a snapshot has nodes, and it is the last one.
+        var scratch: wire.Scratch = undefined;
+        var at = start;
+        while (count < messages.len and inbound.entries.len - entries_count >= entries_max) {
+            scratch.entries = inbound.entries[entries_count..][0..entries_max];
+            const size, const message = inbound.next(at, end, settings, &scratch) catch |err| {
+                // What came before it is good, and the next call finds it again.
+                if (count > 0) break;
+                return err;
+            } orelse break;
+            messages[count] = message;
+            count += 1;
+            at += size;
+            switch (message) {
+                .append_entries => |*request| entries_count += request.entries.len,
+                .install_snapshot => break,
+                else => {},
+            }
+        }
+        // The other side cannot show that it is there while nothing is read.
+        inbound.guard.extend(io, std.math.maxInt(u64));
+        try receiver.receive(io, messages[0..count]);
+        inbound.guard.extend(io, socket.now_ms(io) + settings.silence_ms);
+        return at;
+    }
+
+    /// The message at `start` and the length of its frame. Null if some of it is missing, or if it
+    /// is a ping.
+    fn next(
+        inbound: *const Inbound,
+        start: usize,
+        end: usize,
+        settings: *const Settings,
+        scratch: *wire.Scratch,
+    ) error{ConnectionLost}!?struct { usize, Message } {
+        var needed: usize = undefined;
+        const size = try inbound.next_size(start, end, settings.limits, &needed) orelse
+            return null;
+        if (size == link_module.ping.len) return null;
+        const message = wire.decode(inbound.buffer[start..][0..size], scratch) catch
+            return error.ConnectionLost;
         const header = message.header();
         if (header.from != inbound.from) return error.ConnectionLost;
         if (header.to != settings.self) return error.ConnectionLost;
-        // The other side cannot show that it is there while nothing is read.
-        inbound.guard.extend(io, std.math.maxInt(u64));
-        try receiver.receive(io, &message);
-        inbound.guard.extend(io, socket.now_ms(io) + settings.silence_ms);
+        return .{ size, message };
     }
 };

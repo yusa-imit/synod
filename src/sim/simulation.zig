@@ -66,8 +66,12 @@ pub const nodes_max: u8 = 7;
 /// Ticks one `Driver.poll` may run; a tick event polls every `tick_ms`, so one is enough.
 const ticks_per_poll_max: u32 = 2;
 
-/// Unsynced ops a node's `CrashStore` journal holds; a step makes at most three.
-const journal_ops_max: u32 = 8;
+/// Unsynced ops a node's `CrashStore` journal holds. A step makes at most three, and with
+/// `Options.syncs_later` a sync comes after four steps on average.
+const journal_ops_max: u32 = 32;
+
+/// With `Options.syncs_later`, one of so many calls of a driver is followed by a sync.
+const calls_per_sync: u64 = 4;
 
 /// A torn crash's armed failure fires on one of the next `[0, torn_calls_until_max)` calls.
 const torn_calls_until_max: u64 = 2;
@@ -148,6 +152,9 @@ pub const Options = struct {
     /// Snapshots are written while the node goes on (`StateMachine.SnapshotError.SnapshotLater`):
     /// at each tick a quarter of those that wait are done, and now and then one fails.
     snapshots_later: bool = false,
+    /// What messages and proposals bring to a disk waits there for that of others
+    /// (`Driver.receive_more`), now and then until the next tick, and a crash can come before.
+    syncs_later: bool = false,
     /// After the run, everything is mended and the cluster gets so much time at most to agree
     /// (`Simulation.settle`); 0 to end without it.
     settle_ms_max: u64 = 0,
@@ -399,6 +406,8 @@ pub const Simulation = struct {
     propose_seq: u8,
     /// The seeded membership changes (`derive_seed(.faults, 1)`), and when the next one is due.
     changes_prng: Prng,
+    /// When what waits for a disk is synced.
+    syncs_prng: Prng,
     change_next_ms: u64,
     changes: u64,
     /// Draws when a snapshot is written (`derive_seed(.faults, 2)`).
@@ -497,6 +506,7 @@ pub const Simulation = struct {
             simulation.fault_next_ms = 1 + simulation.faults_prng.uint_less_than(interval_ms_max);
         }
         simulation.changes_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 1));
+        simulation.syncs_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 2));
         simulation.change_next_ms = std.math.maxInt(u64);
         simulation.changes = 0;
         simulation.settling = false;
@@ -881,9 +891,10 @@ pub const Simulation = struct {
                 const slot: u8 = @intCast(@backingInt(target) - 1);
                 assert(slot < simulation.options.nodes_count);
                 if (simulation.nodes[slot].down) return simulation.network.drop_down();
-                simulation.nodes[slot].driver.receive(io, message) catch |err| {
+                simulation.nodes[slot].driver.receive_more(io, message) catch |err| {
                     return simulation.node_fault(io, slot, err);
                 };
+                if (!try simulation.sync_draw(io, slot)) return;
                 simulation.reads_collect(slot);
             },
             .tick => {
@@ -1078,7 +1089,13 @@ pub const Simulation = struct {
             sim_node.store.arm_failure(calls_until);
             return;
         }
-        simulation.node_down(io, slot, sim_node.store.unsynced_count(), false);
+        // The power goes, so what no sync had brought to the disk may be gone.
+        const unsynced = sim_node.store.unsynced_count();
+        const keep = if (simulation.options.syncs_later)
+            simulation.syncs_prng.uint_less_than(@as(u64, unsynced) + 1)
+        else
+            unsynced;
+        simulation.node_down(io, slot, @intCast(keep), false);
         simulation.restart_schedule(slot);
     }
 
@@ -1142,7 +1159,7 @@ pub const Simulation = struct {
         simulation.propose_seq +%= 1;
         data[0] = simulation.propose_seq;
         const len = simulation.options.proposals.data_bytes;
-        _ = simulation.nodes[slot].driver.propose(io, data[0..len]) catch |err| switch (err) {
+        _ = simulation.nodes[slot].driver.propose_more(io, data[0..len]) catch |err| switch (err) {
             error.ProposeNotLeader, error.ProposeLogFull => return,
             // `options_validate` bounds `data_bytes` by `entry_bytes_max`: a harness bug.
             error.ProposeTooLarge => return err,
@@ -1150,6 +1167,19 @@ pub const Simulation = struct {
         };
         simulation.reads_collect(slot);
         simulation.proposed += 1;
+        _ = try simulation.sync_draw(io, slot);
+    }
+
+    /// After a call that leaves the sync to a later one: whether this node goes on. It has crashed
+    /// if not.
+    fn sync_draw(simulation: *Simulation, io: Io, slot: u8) Error!bool {
+        const is_later = simulation.options.syncs_later;
+        if (is_later and simulation.syncs_prng.uint_less_than(calls_per_sync) != 0) return true;
+        simulation.nodes[slot].driver.settle(io) catch |err| {
+            try simulation.node_fault(io, slot, err);
+            return false;
+        };
+        return true;
     }
 
     /// One workload command (the draw schedules the next one): a seeded node that believes it

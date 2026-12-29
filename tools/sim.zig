@@ -215,8 +215,9 @@ fn parse_u64(value: []const u8) ParseError!u64 {
 /// below it. Every eighth seed takes none, so that its log runs full. Half of the seeds change the
 /// members of the cluster, and half read by ReadIndex instead of through the log. A fifth of those
 /// with snapshots have room for the bytes of few entries, fewer than make a snapshot due. Three of
-/// seven write their snapshots while they go on. In the end the cluster is mended and has to agree,
-/// unless its log is full.
+/// seven write their snapshots while they go on. In half of all, one sync does for several messages
+/// (`Driver.receive_more`). In the end the cluster is mended and has to agree, unless its log is
+/// full.
 pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     var options = sim.Options.sweep(seed);
     options.plant = plant;
@@ -246,6 +247,7 @@ pub fn stress_options(seed: u64, plant: sim.Plant) sim.Options {
     if (options.raft.snapshot_entries_min > 0) {
         options.snapshots_later = seed % 7 < 3 or plant == .held_drifts;
     }
+    options.syncs_later = seed / 8 % 2 == 1;
     // Only a ReadIndex read can be stale.
     if (seed / 4 % 2 == 1 or plant == .stale_read) options.workload.reads = .index;
     assert(options.faults.crash_percent + options.faults.partition_percent <= 100);

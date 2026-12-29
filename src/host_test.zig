@@ -523,16 +523,29 @@ const Table = struct {
             random.uintLessThan(usize, table.queue.items.len)
         else
             0;
-        const frame = table.queue.orderedRemove(at);
-        defer gpa.free(frame);
-        var entries: [4]types.Entry = undefined;
-        var scratch: wire.Scratch = .{ .entries = &entries, .nodes = undefined };
-        const message = try wire.decode(frame, &scratch);
-        const from = @backingInt(message.header().from);
-        const to = @backingInt(message.header().to);
+        // What one node has sent to another may come together.
+        const count_max = if (random.boolean()) 1 else random.intRangeAtMost(usize, 1, 5);
+        var frames: [5][]u8 = undefined;
+        var messages: [5]Message = undefined;
+        var scratches: [5]wire.Scratch = undefined;
+        var entries: [5][4]types.Entry = undefined;
+        var count: usize = 0;
+        defer for (frames[0..count]) |frame| gpa.free(frame);
+        while (count < count_max and at < table.queue.items.len) {
+            const frame = table.queue.items[at];
+            scratches[count] = .{ .entries = &entries[count], .nodes = undefined };
+            messages[count] = try wire.decode(frame, &scratches[count]);
+            const header = messages[count].header();
+            const first = messages[0].header();
+            if (header.from != first.from or header.to != first.to) break;
+            frames[count] = table.queue.orderedRemove(at);
+            count += 1;
+        }
+        const from = @backingInt(messages[0].header().from);
+        const to = @backingInt(messages[0].header().to);
         if (from == table.cut_off or to == table.cut_off) return;
         const seat = &table.seats[@intCast(to - 1)];
-        var waiter: waiting.Waiter = .{ .number = 0, .message = &message };
+        var waiter: waiting.Waiter = .{ .number = 0, .messages = messages[0..count] };
         seat.host.messages.append(&waiter);
         try seat.turn();
         try table.reads_check();

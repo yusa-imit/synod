@@ -15,8 +15,8 @@ pub const Outcome = enum { done, failed, unknown, stopped };
 pub const Waiter = struct {
     /// What it waits for: a position, or the number of a read.
     number: u64,
-    /// Or the message that it has brought.
-    message: ?*const types.Message = null,
+    /// Or the messages that it has brought.
+    messages: []const types.Message = &.{},
     outcome: ?Outcome = null,
     event: Io.Event = .unset,
     previous: ?*Waiter = null,

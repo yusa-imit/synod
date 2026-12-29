@@ -290,7 +290,9 @@ const Wire = struct {
         assert(self.sent_len < sent_max);
         self.sent[self.sent_len] = message.*;
         self.sent_len += 1;
-        self.unsynced_sends += @intFromBool(self.rec.unsynced);
+        // What a leader sends does not say that it has something (ADR-017).
+        const says = message.* != .append_entries;
+        self.unsynced_sends += @intFromBool(says and self.rec.unsynced);
         switch (message.*) {
             .install_snapshot => |request| {
                 self.snap_len = request.snapshot.data.len;

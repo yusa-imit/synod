@@ -16,6 +16,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Changed
 
+- A node syncs once for all messages that have come meanwhile, and a leader sends an entry while it
+  goes to its own disk (`docs/adr/0017-one-sync-for-many.md`). With 50 clients that write one record
+  at a time, three nodes on one machine do 2.6 times as much, and with 16 records at a time 3.4
+  times. `Driver.receive_more` and `propose_more` leave the sync to `Driver.settle`.
+- `tcp.Receiver.receive` gets all messages that have come together, as a slice.
 - `zig build test-failures` takes the place of `zig build test-kill`, and does all of that to the
   journal of `examples/`. `-Dturns=N` says how often, `-Dfailure=NAME` chooses one way.
 

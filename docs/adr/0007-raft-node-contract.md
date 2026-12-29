@@ -113,7 +113,8 @@ pub const Driver = struct { // src/driver.zig, the std.Io boundary (ADR-002)
   at `applied_index == .zero` whose first step applies `(0, commit_index]` into a fresh state
   machine. `Driver.init` reads the store into a `gpa` scratch slice freed before return (reads
   do not mutate, so `get` borrows hold). A new leader appends an empty `.normal` entry (§5.4.2).
-- **Persist, sync, send, apply; fail-stop.** The driver runs the persist phase, then one
+- **Persist, sync, send, apply; fail-stop.** (ADR-0017 lets one sync do for several steps, and a
+  leader send before its own.) The driver runs the persist phase, then one
   `store.sync()` if it held any effect that a peer may rely on, then sends, then applies (an `unsynced` flag is
   asserted clear before each send and apply). Step N+1 never runs before step N's sync, so the
   node counts its own match as `last_index` and every vote or ack is durable before it leaves.
