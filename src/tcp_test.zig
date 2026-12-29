@@ -65,6 +65,8 @@ const Inbox = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     count: u64 = 0,
+    /// Most messages that came in one call.
+    together_max: usize = 0,
     round_last: u64 = 0,
     entry_bytes: u64 = 0,
     snapshot_bytes: u64 = 0,
@@ -130,10 +132,17 @@ const Inbox = struct {
         inbox.changed.broadcast(io);
     }
 
-    fn receive(ptr: *anyopaque, _: Io, message: *const Message) Io.Cancelable!void {
+    fn receive(ptr: *anyopaque, _: Io, messages: []const Message) Io.Cancelable!void {
         const inbox: *Inbox = @ptrCast(@alignCast(ptr));
         try inbox.mutex.lock(io);
         defer inbox.mutex.unlock(io);
+        inbox.together_max = @max(inbox.together_max, messages.len);
+        for (messages) |*message| inbox.take(message);
+        inbox.changed.broadcast(io);
+        while (inbox.busy) try inbox.changed.wait(io, &inbox.mutex);
+    }
+
+    fn take(inbox: *Inbox, message: *const Message) void {
         inbox.count += 1;
         switch (message.*) {
             .append_entries => |*request| {
@@ -149,8 +158,6 @@ const Inbox = struct {
             },
             else => {},
         }
-        inbox.changed.broadcast(io);
-        while (inbox.busy) try inbox.changed.wait(io, &inbox.mutex);
     }
 
     fn set_busy(inbox: *Inbox, busy: bool) void {
@@ -274,6 +281,41 @@ test "tcp: messages arrive in both directions, in order and as they were" {
     try testing.expect(status.connected);
     try testing.expectEqual(@as(u64, 1), status.connections);
     try testing.expectEqual(two.inbox.count, status.sent);
+}
+
+test "tcp: what has come while the receiver was busy is given to it together" {
+    var one: Station = undefined;
+    try one.init(&options_of(1), 0);
+    defer one.deinit();
+    var two: Station = undefined;
+    try two.init(&options_of(2), 0);
+    defer two.deinit();
+    try one.transport.peer_set(node_of(2), two.address_of());
+    var round = try one.reach(1, 2, &two.inbox, 1);
+
+    two.inbox.set_busy(true);
+    var data: [100]u8 = @splat('x');
+    var entries: [8]Entry = undefined;
+    for (&entries, 11..) |*entry, index| entry.* = .{
+        .index = @fromBackingInt(@intCast(index)),
+        .term = @fromBackingInt(3),
+        .kind = .normal,
+        .data = &data,
+    };
+    const bytes_before = two.inbox.entry_bytes;
+    var bytes: u64 = 0;
+    for (0..200) |turn| {
+        const some = entries[0 .. turn % 9];
+        one.transport.send(&append_of(1, 2, round, some));
+        for (some) |entry| bytes += entry.data.len;
+        round += 1;
+    }
+    try socket.timeout_of(50).sleep(io);
+    two.inbox.set_busy(false);
+    try two.inbox.wait_round(round - 1);
+    try testing.expectEqual(bytes_before + bytes, two.inbox.entry_bytes);
+    try testing.expect(two.inbox.together_max > 4);
+    try testing.expect(!two.inbox.disorder);
 }
 
 test "tcp: a node that comes back is found again" {

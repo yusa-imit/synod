@@ -5,11 +5,16 @@
 //! `raft.Node` per call, and runs the returned `Effects` in phase order: the persist phase
 //! (`truncate`, `append`, `save_hard_state`), one `sync`, then `send`, then `apply`.
 //!
-//! Invariants: an `unsynced` flag is set by every persist effect that a promise to a peer rests on
-//! and cleared by `sync`; it is asserted clear before each send and apply, so a vote or ack never
-//! leaves before it is durable. A `save_hard_state` that only moves the commit index is not one of
-//! them: a node that has forgotten it learns it again, so it waits for the next `sync` and a
-//! commit costs none of its own.
+//! Invariants: every persist effect that a promise to a peer rests on is `unsynced` until `sync`
+//! returns, and no vote or ack leaves and nothing is applied that rests on it before
+//! (`Unsynced`). The entries that a leader sends are no promise: it sends them first and waits for
+//! its own disk then, but takes no answer to them before, for it counts itself among those that
+//! have them. A `save_hard_state` that only moves the commit index is no promise either: a node
+//! that has forgotten it learns it again, so it waits for the next `sync` and a commit costs none
+//! of its own.
+//!
+//! One sync can do for several calls (ADR-017): `receive_more` and `propose_more` leave it, and
+//! the acks that wait for it, to `settle`. Every other call settles first.
 //! Phases are asserted non-decreasing as each effect executes. Any `Fault` stops the driver
 //! (`stopped`); a stopped driver asserts on every later call and the only recovery is a fresh
 //! `Driver.init` over the same store (ADR-006 crash model). A rejected `receive` or `propose`
@@ -53,12 +58,31 @@ const Rng = interfaces.Rng;
 const StateMachine = interfaces.StateMachine;
 const Transport = interfaces.Transport;
 
-/// True when an effect of `phase` may run given `unsynced` (a persist effect ran and no
-/// `sync` has returned since). Sends and applies need a clear flag: every vote or ack leaves
-/// only after it is durable. The driver asserts this before each send and apply.
-pub fn phase_ready(unsynced: bool, phase: Effect.Phase) bool {
-    return !unsynced or (phase != .send and phase != .apply);
-}
+/// What the store has been given since `sync` has returned the last time.
+pub const Unsynced = struct {
+    /// Everything up to here is durable.
+    synced: types.Index,
+    entries: bool = false,
+    /// A term or a vote.
+    promise: bool = false,
+
+    /// Whether `message` may leave. All but the entries of a leader say what this node has.
+    pub fn may_send(unsynced: *const Unsynced, message: *const Message) bool {
+        if (unsynced.promise) return false;
+        return !unsynced.entries or message.* == .append_entries;
+    }
+
+    pub fn may_apply(unsynced: *const Unsynced, last: types.Index) bool {
+        return !unsynced.promise and (!unsynced.entries or last.order(unsynced.synced) != .gt);
+    }
+
+    fn any(unsynced: *const Unsynced) bool {
+        return unsynced.entries or unsynced.promise;
+    }
+};
+
+/// Acks that wait for one sync. When there are as many, it is time for that.
+const acks_max = 64;
 
 /// True when `next` may follow `previous` in one `Effects` view (phases never decrease).
 pub fn phase_ordered(previous: Effect.Phase, next: Effect.Phase) bool {
@@ -81,6 +105,10 @@ pub const Driver = struct {
     /// `reads_max` slots: the reads that completed in the last call (`reads_done`); owned.
     reads_done_buffer: []ReadDone,
     reads_done_len: u32,
+    unsynced: Unsynced,
+    /// What leaves after the next sync, in this order. An ack borrows nothing.
+    acks: [acks_max]Message,
+    acks_len: u32,
 
     const Promised = struct { term: types.Term, vote: types.NodeId };
 
@@ -163,6 +191,8 @@ pub const Driver = struct {
         driver.deps = deps;
         driver.options = options;
         driver.last_tick_ms = deps.clock.now_ms();
+        driver.unsynced = .{ .synced = deps.store.last_index() };
+        driver.acks_len = 0;
         assert(!driver.stopped);
         assert(driver.snapshot_buffer.len == config.message_limits.snapshot_bytes_max);
     }
@@ -198,8 +228,22 @@ pub const Driver = struct {
         io: Io,
         message: *const Message,
     ) (raft.ReceiveError || Fault)!void {
-        _ = io;
+        try driver.receive_more(io, message);
+        try driver.settle(io);
+    }
+
+    /// As `receive`, but what the message brings to the disk may wait there for that of others, and
+    /// its answer with it, until `settle`. The message is not borrowed any longer than this call.
+    pub fn receive_more(
+        driver: *Driver,
+        io: Io,
+        message: *const Message,
+    ) (raft.ReceiveError || Fault)!void {
         assert(!driver.stopped);
+        // A leader counts itself among those that have its entries. And what is not from a leader
+        // makes effects that must not wait.
+        const is_leader = driver.node.status().role == .leader;
+        if (is_leader or message.* != .append_entries) try driver.settle(io);
         driver.reads_done_len = 0;
         const effects = driver.node.step(.{ .message = message }) catch |err| {
             // A message input cannot produce a `Propose*` error, so the cast only narrows.
@@ -207,6 +251,15 @@ pub const Driver = struct {
         };
         try driver.execute(effects);
         assert(!driver.stopped);
+    }
+
+    /// One sync for all that the calls before have left to it, and then their acks.
+    /// Precondition: not stopped.
+    pub fn settle(driver: *Driver, io: Io) Fault!void {
+        _ = io;
+        assert(!driver.stopped);
+        errdefer driver.stopped = true;
+        try driver.sync();
     }
 
     /// Where a proposal stands in the log. It is committed once an entry of this term is applied at
@@ -219,6 +272,17 @@ pub const Driver = struct {
     /// Proposes `data` to the node (leader only) and executes the effects.
     /// Precondition: not stopped.
     pub fn propose(
+        driver: *Driver,
+        io: Io,
+        data: []const u8,
+    ) (raft.ProposeError || Fault)!Proposed {
+        const proposed = try driver.propose_more(io, data);
+        try driver.settle(io);
+        return proposed;
+    }
+
+    /// As `propose`, but it does not wait for the disk of this node: `settle` does.
+    pub fn propose_more(
         driver: *Driver,
         io: Io,
         data: []const u8,
@@ -247,26 +311,26 @@ pub const Driver = struct {
         io: Io,
         target: *const Configuration,
     ) (raft.ConfChangeError || Fault)!void {
-        _ = io;
-        assert(!driver.stopped);
+        try driver.settle(io);
         driver.reads_done_len = 0;
         const effects = driver.node.step(.{ .conf_change = target }) catch |err| {
             // A conf-change input cannot produce a message, propose or read error.
             return @errorCast(err);
         };
         try driver.execute(effects);
+        try driver.settle(io);
         assert(!driver.stopped);
     }
 
     /// Stops leading, if this node does, because its state machine has what no log has. Another
     /// node leads next, or this one again at a later term. Precondition: not stopped.
     pub fn resign(driver: *Driver, io: Io) Fault!void {
-        _ = io;
-        assert(!driver.stopped);
+        try driver.settle(io);
         driver.reads_done_len = 0;
         const effects = driver.node.step(.resign) catch unreachable; // proof: it carries nothing
         // that could be wrong.
         try driver.execute(effects);
+        try driver.settle(io);
         assert(driver.node.status().role != .leader);
     }
 
@@ -278,14 +342,14 @@ pub const Driver = struct {
         io: Io,
         ctx: u64,
     ) (raft.ReadIndexError || Fault)!void {
-        _ = io;
-        assert(!driver.stopped);
+        try driver.settle(io);
         driver.reads_done_len = 0;
         const effects = driver.node.step(.{ .read_index = ctx }) catch |err| {
             // A read input cannot produce a message, propose or conf-change error.
             return @errorCast(err);
         };
         try driver.execute(effects);
+        try driver.settle(io);
         assert(!driver.stopped);
     }
 
@@ -299,8 +363,7 @@ pub const Driver = struct {
     /// Turns elapsed clock time into ticks and steps the node once per tick.
     /// Precondition: not stopped, and the injected clock never runs backwards.
     pub fn poll(driver: *Driver, io: Io) Fault!void {
-        _ = io;
-        assert(!driver.stopped);
+        try driver.settle(io);
         const now_ms = driver.deps.clock.now_ms();
         assert(now_ms >= driver.last_tick_ms);
         driver.reads_done_len = 0;
@@ -318,6 +381,7 @@ pub const Driver = struct {
             const effects = driver.node.step(.tick) catch unreachable; // proof: a tick input
             // carries no message or data, so no `StepError` variant can occur.
             try driver.execute(effects);
+            try driver.settle(io);
         }
     }
 
@@ -332,8 +396,7 @@ pub const Driver = struct {
     /// Saves `data`, the state as of `snapshot_awaited`, which must not be null, and compacts the
     /// log. `StoreFull` and every other error stop the driver.
     pub fn snapshot_finish(driver: *Driver, io: Io, data: []const u8) Fault!void {
-        _ = io;
-        assert(!driver.stopped);
+        try driver.settle(io);
         driver.reads_done_len = 0;
         errdefer driver.stopped = true;
         if (data.len > driver.snapshot_buffer.len) return error.SnapshotTooLarge;
@@ -442,32 +505,35 @@ pub const Driver = struct {
         return hard_state.term != given.term or hard_state.vote != given.vote;
     }
 
-    /// Runs one step's effects in order. The persist phase sets `unsynced`; the first later
-    /// effect of a send or apply phase is preceded by exactly one `sync`.
+    /// Runs one step's effects in order, and leaves what may wait for `sync`.
     fn execute(driver: *Driver, effects: Effects) Fault!void {
         errdefer driver.stopped = true;
         const store = driver.deps.store;
-        var unsynced = false;
+        const unsynced = &driver.unsynced;
         var previous: Effect.Phase = .persist;
 
         for (effects.items) |*effect| {
             const phase = effect.phase();
             assert(phase_ordered(previous, phase));
             previous = phase;
-            if (unsynced and phase != .persist) {
-                try store.sync();
-                unsynced = false;
-            }
-            assert(phase_ready(unsynced, phase));
             switch (effect.*) {
-                .truncate => |from| try store.truncate(from),
-                .append => |entries| try store.append(entries),
+                .truncate => |from| {
+                    try store.truncate(from);
+                    unsynced.entries = true;
+                    const before = @backingInt(from) - 1;
+                    unsynced.synced = @fromBackingInt(@min(@backingInt(unsynced.synced), before));
+                },
+                .append => |entries| {
+                    try store.append(entries);
+                    unsynced.entries = true;
+                },
                 .save_hard_state => |*hard_state| {
                     try store.save_hard_state(hard_state);
-                    if (!driver.promises(hard_state)) continue;
+                    if (driver.promises(hard_state)) unsynced.promise = true;
                 },
-                .send => |*message| driver.deps.transport.send(message),
+                .send => |*message| try driver.message_send(message),
                 .apply => |entries| {
+                    if (!unsynced.may_apply(entries[entries.len - 1].index)) try driver.sync();
                     for (entries) |*entry| try driver.deps.state_machine.apply(entry);
                 },
                 .leader_changed => {},
@@ -475,19 +541,43 @@ pub const Driver = struct {
                 .read_failed => |reads| driver.reads_record(reads, .failed),
                 .save_snapshot => |*record| {
                     try store.save_snapshot(&record.snapshot, &record.configuration);
+                    unsynced.promise = true;
                 },
                 .send_snapshot => |*send| try driver.snapshot_send(send),
-                .restore => |index| try driver.snapshot_restore(index),
+                .restore => |index| {
+                    try driver.sync();
+                    try driver.snapshot_restore(index);
+                },
                 // The last effect of the step (ADR-009): `snapshot_saved` replaces the view.
-                .snapshot_due => |*due| try driver.snapshot_save(due),
+                .snapshot_due => |*due| {
+                    try driver.sync();
+                    try driver.snapshot_save(due);
+                },
             }
-            if (phase == .persist) unsynced = true;
         }
-        if (unsynced) {
-            try store.sync();
-            unsynced = false;
+    }
+
+    fn message_send(driver: *Driver, message: *const Message) Fault!void {
+        if (driver.unsynced.may_send(message)) return driver.deps.transport.send(message);
+        if (message.* != .append_entries_response or driver.acks_len == acks_max) {
+            try driver.sync();
+            return driver.deps.transport.send(message);
         }
-        assert(!unsynced);
+        driver.acks[driver.acks_len] = message.*;
+        driver.acks_len += 1;
+    }
+
+    /// Makes all that the store has been given durable, and sends the acks that wait for it.
+    fn sync(driver: *Driver) Fault!void {
+        const store = driver.deps.store;
+        if (!driver.unsynced.any()) {
+            assert(driver.acks_len == 0);
+            return;
+        }
+        try store.sync();
+        driver.unsynced = .{ .synced = store.last_index() };
+        for (driver.acks[0..driver.acks_len]) |*ack| driver.deps.transport.send(ack);
+        driver.acks_len = 0;
     }
 };
 

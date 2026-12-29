@@ -43,18 +43,18 @@ const proposals = 100;
 
 // ---- recording seams ------------------------------------------------------------------------
 
-/// `save_commit` is a hard state with nothing new but the commit index.
-const Kind = enum { append, truncate, save_hard_state, save_commit, sync, send, apply };
-
-/// Persist = 1, sync = 2, send = 3, apply = 4: ADR-007's "persist, sync, send, apply".
-fn rank(kind: Kind) u8 {
-    return switch (kind) {
-        .append, .truncate, .save_hard_state, .save_commit => 1,
-        .sync => 2,
-        .send => 3,
-        .apply => 4,
-    };
-}
+/// `save_commit` is a hard state with nothing new but the commit index, and `send_entries` what a
+/// leader sends.
+const Kind = enum {
+    append,
+    truncate,
+    save_hard_state,
+    save_commit,
+    send_entries,
+    sync,
+    send,
+    apply,
+};
 
 const Trace = struct {
     kinds: [trace_max]Kind = undefined,
@@ -86,16 +86,28 @@ const Trace = struct {
     }
 };
 
-/// One driver call is one step: its calls never go back a phase, and it syncs exactly once if it
-/// persisted anything that a peer may rely on, else never. A commit index is no such thing.
+/// One driver call syncs exactly once if it persisted anything that a peer may rely on, else never.
+/// A commit index is no such thing. What says that this node has something leaves after that sync,
+/// and what a leader sends leaves only after its term is safe.
 fn check_trace(trace: *const Trace) !void {
-    var previous: u8 = 0;
+    var persisted = false;
+    var promised = false;
     var persists: u32 = 0;
-    for (trace.kinds[0..trace.len]) |kind| {
-        try testing.expect(rank(kind) >= previous);
-        previous = rank(kind);
-        persists += @intFromBool(rank(kind) == 1 and kind != .save_commit);
-    }
+    for (trace.kinds[0..trace.len]) |kind| switch (kind) {
+        .append, .truncate, .save_hard_state => {
+            persisted = true;
+            promised = promised or kind == .save_hard_state;
+            persists += 1;
+        },
+        .sync => {
+            persisted = false;
+            promised = false;
+        },
+        .send => try testing.expect(!persisted),
+        .send_entries => try testing.expect(!promised),
+        .save_commit, .apply => {},
+    };
+    try testing.expect(!persisted);
     try testing.expectEqual(@as(u32, @intFromBool(persists > 0)), trace.count(.sync));
 }
 
@@ -288,7 +300,7 @@ const Wire = struct {
     net: *Net,
     trace: *Trace,
     pub fn send(self: *Wire, message: *const Message) void {
-        self.trace.push(.send);
+        self.trace.push(if (message.* == .append_entries) .send_entries else .send);
         self.net.push(message);
     }
 };
@@ -543,12 +555,30 @@ test "driver: three drivers elect one leader and apply the same 100 entries in o
 
 // ---- 2. persist, sync, send, apply ----------------------------------------------------------
 
-test "driver: phase_ready vetoes a send or apply while the store is unsynced" {
-    for (std.meta.tags(raft.Effect.Phase)) |phase| {
-        try testing.expect(driver_module.phase_ready(false, phase));
-        const needs_sync = phase == .send or phase == .apply;
-        try testing.expectEqual(!needs_sync, driver_module.phase_ready(true, phase));
+test "driver: what is unsynced vetoes the votes, the acks and what rests on it" {
+    const ack = fx.append_response(1, 2, 1);
+    const vote = fx.vote_response(1, 2, 1, true);
+    const entries = fx.append_request(1, 1, 0, 0, 0, &.{});
+    const synced: driver_module.Unsynced = .{ .synced = fx.idx(5) };
+    for ([_]*const Message{ &ack, &vote, &entries }) |message| {
+        try testing.expect(synced.may_send(message));
     }
+    try testing.expect(synced.may_apply(fx.idx(9)));
+
+    var unsynced = synced;
+    unsynced.entries = true;
+    try testing.expect(!unsynced.may_send(&ack));
+    try testing.expect(!unsynced.may_send(&vote));
+    try testing.expect(unsynced.may_send(&entries));
+    try testing.expect(unsynced.may_apply(fx.idx(5)));
+    try testing.expect(!unsynced.may_apply(fx.idx(6)));
+
+    unsynced = synced;
+    unsynced.promise = true;
+    for ([_]*const Message{ &ack, &vote, &entries }) |message| {
+        try testing.expect(!unsynced.may_send(message));
+    }
+    try testing.expect(!unsynced.may_apply(fx.idx(1)));
 }
 
 test "driver: phase_ordered accepts a non-decreasing phase and refuses a step back" {
@@ -611,6 +641,116 @@ test "driver: a commit index alone waits for the next sync, a new term does not"
     try testing.expectEqual(@as(u32, 1), peer.trace.count(.save_hard_state));
     try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
     try testing.expect(peer.trace.first(.sync).? < peer.trace.first(.send).?);
+}
+
+/// A follower with one entry that a leader, 2, has sent at term 1.
+fn follower_create(peer: *Peer, net: *Net) !void {
+    try peer.create(testing.allocator, 1, net, 32, null);
+    errdefer peer.destroy(testing.allocator);
+    try peer.boot(testing.allocator);
+    try peer.receive(&fx.append_request(2, 1, 0, 0, 0, &.{fx.entry(1, 1, "a")}));
+    _ = net.pop().?;
+    peer.trace.len = 0;
+}
+
+test "driver: messages that came together wait for one sync, and no answer leaves before it" {
+    var net: Net = .{};
+    var peer: Peer = undefined;
+    try follower_create(&peer, &net);
+    defer peer.destroy(testing.allocator);
+
+    const driver = &peer.driver;
+    for (2..6) |index| {
+        const entry = fx.entry(index, 1, "b");
+        const message = fx.append_request(2, 1, index - 1, 1, 0, &.{entry});
+        try driver.receive_more(testing.io, &message);
+    }
+    try testing.expectEqual(@as(u32, 4), peer.trace.count(.append));
+    try testing.expectEqual(@as(u32, 0), peer.trace.count(.sync));
+    try testing.expectEqual(@as(u32, 0), peer.trace.count(.send));
+
+    try driver.settle(testing.io);
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
+    try testing.expectEqual(@as(u32, 4), peer.trace.count(.send));
+    try testing.expect(peer.trace.first(.sync).? < peer.trace.first(.send).?);
+    for (2..6) |index| {
+        const ack = net.pop().?.message.append_entries_response;
+        try testing.expectEqual(types.AppendOutcome{ .accepted = fx.idx(index) }, ack.outcome);
+    }
+    // There is nothing left to do.
+    peer.trace.len = 0;
+    try driver.settle(testing.io);
+    try testing.expectEqual(@as(u32, 0), peer.trace.len);
+}
+
+test "driver: what waits for a sync is not applied, and what does not is" {
+    var net: Net = .{};
+    var peer: Peer = undefined;
+    try follower_create(&peer, &net);
+    defer peer.destroy(testing.allocator);
+
+    const driver = &peer.driver;
+    // The leader says that 1 is committed, which has been synced.
+    try driver.receive_more(testing.io, &fx.append_request(2, 1, 1, 1, 1, &.{fx.entry(2, 1, "b")}));
+    try testing.expectEqual(@as(u32, 1), peer.sm.len);
+    try testing.expectEqual(@as(u32, 0), peer.trace.count(.sync));
+    // And now that 2 is, which has not.
+    try driver.receive_more(testing.io, &fx.append_request(2, 1, 2, 1, 2, &.{fx.entry(3, 1, "c")}));
+    try testing.expectEqual(@as(u32, 2), peer.sm.len);
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
+    try testing.expect(peer.trace.last(.sync).? < peer.trace.last(.apply).?);
+    try driver.settle(testing.io);
+    try testing.expectEqual(@as(u32, 1), peer.trace.count(.sync));
+    try testing.expectEqual(@as(u32, 2), peer.trace.count(.send));
+}
+
+test "driver: a message of another kind settles what came before it" {
+    var net: Net = .{};
+    var peer: Peer = undefined;
+    try follower_create(&peer, &net);
+    defer peer.destroy(testing.allocator);
+
+    const driver = &peer.driver;
+    try driver.receive_more(testing.io, &fx.append_request(2, 1, 1, 1, 0, &.{fx.entry(2, 1, "b")}));
+    try testing.expectEqual(@as(u32, 0), peer.trace.count(.sync));
+    try driver.receive_more(testing.io, &fx.vote_request_at(3, 1, 2, 2, 1));
+    try testing.expect(net.pop().?.message == .append_entries_response);
+    try testing.expect(peer.trace.first(.sync).? < peer.trace.first(.send).?);
+    // Its own answer has a term that must not be forgotten.
+    const vote = net.pop().?.message.request_vote_response;
+    try testing.expectEqual(fx.node_id(3), vote.header.to);
+    try testing.expectEqual(@as(u32, 2), peer.trace.count(.sync));
+    try testing.expect(peer.trace.last(.sync).? < peer.trace.last(.send).?);
+}
+
+test "driver: a leader sends an entry before it is on its own disk" {
+    var cluster: Cluster = undefined;
+    try cluster.init(testing.allocator, 32);
+    defer cluster.deinit(testing.allocator);
+    const leader = try cluster.elect();
+    try cluster.drain();
+
+    leader.trace.len = 0;
+    const driver = &leader.driver;
+    for (0..3) |_| _ = try driver.propose_more(testing.io, "x");
+    try testing.expectEqual(@as(u32, 0), leader.trace.count(.sync));
+    try testing.expectEqual(@as(u32, 6), leader.trace.count(.send_entries));
+    // Its own disk counts for the majority as soon as an answer comes.
+    const applied = leader.sm.len;
+    leader.trace.len = 0;
+    const id = leader.status().leader;
+    while (cluster.net.pop()) |packet| {
+        var buffer: [entries_per]Entry = undefined;
+        const message = packet.view(&buffer);
+        if (message.header().to != id) {
+            try cluster.deliver(&packet);
+        } else {
+            try driver.receive_more(testing.io, &message);
+        }
+    }
+    try testing.expectEqual(applied + 3, leader.sm.len);
+    try testing.expectEqual(@as(u32, 1), leader.trace.count(.sync));
+    try testing.expect(leader.trace.first(.sync).? < leader.trace.first(.apply).?);
 }
 
 test "driver: a conflict truncates before it appends and both precede the sync and reply" {

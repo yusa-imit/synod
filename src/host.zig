@@ -13,7 +13,8 @@
 //! The driver takes one input after the other and waits for the disk in between. The host lets it
 //! do that in one task, `run`. Whoever wants something puts it down here, and `run` takes all that
 //! has gathered at once. So everything that is appended while the disk is busy goes down together,
-//! in one entry and with one sync, and all reads that wait share one round trip.
+//! in one entry and with one sync, so do the messages that have come from the others, and all reads
+//! that wait share one round trip.
 //!
 //! Snapshots are files. One is written while the node goes on, in a task that `run` starts, and
 //! another such task carries it to a node that has fallen behind the log.
@@ -883,10 +884,10 @@ pub const Host = struct {
         return host.status;
     }
 
-    /// `tcp.Receiver`. Returns when the driver has taken the message, which it has not copied.
-    fn receive(ptr: *anyopaque, io: Io, message: *const Message) Io.Cancelable!void {
+    /// `tcp.Receiver`. Returns when the driver has taken the messages, which it has not copied.
+    fn receive(ptr: *anyopaque, io: Io, messages: []const Message) Io.Cancelable!void {
         const host: *Host = @ptrCast(@alignCast(ptr));
-        var waiter: Waiter = .{ .number = 0, .message = message };
+        var waiter: Waiter = .{ .number = 0, .messages = messages };
         {
             try host.mutex.lock(io);
             defer host.mutex.unlock(io);
@@ -939,15 +940,19 @@ pub const Host = struct {
         host.read_full = false;
         try host.driver.poll(io);
         try host.stepped();
-        while (host.message_take()) |waiter| {
+        while (host.messages_take()) |waiter| {
             defer waiter.event.set(io);
-            if (host.file_missing(waiter.message.?)) continue;
-            host.driver.receive(io, waiter.message.?) catch |err| {
-                // A message that the node refused changes nothing.
-                if (host.driver.stopped) return @errorCast(err);
-            };
-            try host.stepped();
+            for (waiter.messages) |*message| {
+                if (host.file_missing(message)) continue;
+                host.driver.receive_more(io, message) catch |err| {
+                    // A message that the node refused changes nothing.
+                    if (host.driver.stopped) return @errorCast(err);
+                };
+                try host.stepped();
+            }
         }
+        // One wait for the disk for all of them.
+        try host.driver.settle(io);
         try host.snapshot_come();
         try host.change_make();
         try host.members_follow();
@@ -955,7 +960,7 @@ pub const Host = struct {
         try host.read_ask();
     }
 
-    fn message_take(host: *Host) ?*Waiter {
+    fn messages_take(host: *Host) ?*Waiter {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
         const first = host.messages.first orelse return null;
@@ -963,8 +968,14 @@ pub const Host = struct {
         return first;
     }
 
-    /// Proposes what has gathered, as much as an entry takes at a time.
+    /// Proposes what has gathered. The others get it while it goes to the disk here.
     fn propose(host: *Host) Driver.Fault!void {
+        try host.propose_more();
+        try host.driver.settle(host.io);
+    }
+
+    /// As much as an entry takes at a time.
+    fn propose_more(host: *Host) Driver.Fault!void {
         const io = host.io;
         const entry_bytes_max = host.options.raft.message_limits.entry_bytes_max;
         host.outgoing_take();
@@ -977,7 +988,7 @@ pub const Host = struct {
             if (host.room_is_kept()) return;
             const rest = host.outgoing.items[host.outgoing_at..];
             const data = rest[0..@min(rest.len, entry_bytes_max)];
-            _ = host.driver.propose(io, data) catch |err| switch (err) {
+            _ = host.driver.propose_more(io, data) catch |err| switch (err) {
                 // Another turn makes room, as entries are applied and a snapshot is taken.
                 error.ProposeLogFull => return,
                 // `publish` has said so, or will. The records are lost.
