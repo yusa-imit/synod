@@ -116,7 +116,7 @@ votes and waits until the leader sends it something.
 - A node that takes longer to get and load a snapshot than the leader takes to fill its log never
   catches up while that lasts. It needs a longer log (`log_bytes_max`) or less load.
 - A snapshot is sent from the beginning if the connection ends.
-- `zig build test-kill` runs `examples/journal.zig` both ways. With `--ahead yes` the journal tells
+- `zig build test-failures` runs `examples/journal.zig` both ways. With `--ahead yes` the journal tells
   a client which line its own became, and that has to be true in the end.
 - The random test in `host_test.zig` runs three hosts with a clock and a network of its own, and
   compares each snapshot that is saved with the journal that all of them have in the end.

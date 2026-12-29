@@ -79,6 +79,7 @@ pub const DiskLog = struct {
     /// to the caller, who closes it after `close`. `target` must stay where it is until then. All
     /// that was found is durable once this returns.
     ///
+    /// Whoever makes `dir` has to sync the directory it is in, or a power cut can take all of it.
     /// `WouldBlock`: another process has it. `Corrupted`, `ChecksumMismatch`: the files are
     /// damaged where a crash cannot have done it, and nothing was changed. On an error nothing
     /// stays open or allocated.
