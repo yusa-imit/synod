@@ -212,6 +212,12 @@ fn add_strata_module(
         .imports = imports,
     });
     if (!b.isRoot()) return;
+    // Before the build can start again, so that it knows them the first time too
+    const failures: FailuresOptions = .{
+        .turns = b.option(u32, "turns", "How often test-failures stops it (default 100)") orelse
+            100,
+        .only = b.option([]const u8, "failure", "The only way in which test-failures does that"),
+    };
     const strata = b.lazyDependency("strata", .{
         .target = target,
         .optimize = optimize,
@@ -245,7 +251,7 @@ fn add_strata_module(
             .{ .name = "synod_strata", .module = adapter },
         },
     });
-    add_failures_steps(b, target, optimize, journal, strata.module("strata"), test_step);
+    add_failures_steps(b, &failures, journal, strata.module("strata"), test_step);
 }
 
 const failures_root = "src/failures.zig";
@@ -260,15 +266,18 @@ fn add_failures_module(b: *std.Build, target: std.Build.ResolvedTarget) void {
     });
 }
 
+const FailuresOptions = struct { turns: u32, only: ?[]const u8 };
+
 /// The example, a journal on three machines, and the test that stops its leader again and again.
 fn add_failures_steps(
     b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    options: *const FailuresOptions,
     journal: *std.Build.Module,
     strata: *std.Build.Module,
     test_step: *std.Build.Step,
 ) void {
+    const target = journal.resolved_target;
+    const optimize = journal.optimize;
     const failures = b.createModule(.{
         .root_source_file = b.path(failures_root),
         .target = target,
@@ -301,18 +310,15 @@ fn add_failures_steps(
         });
         test_step.dependOn(&program.*.step);
     }
-    const turns = b.option(u32, "turns", "How often test-failures stops it (default 100)") orelse
-        100;
-    const only = b.option([]const u8, "failure", "The only way in which test-failures does that");
     const step = b.step("test-failures", "Stop the leader of three processes again and again");
     var before: ?*std.Build.Step = null;
     for ([_][]const u8{ "kill", "freeze", "cut", "slow", "power" }) |failure| {
-        if (only) |name| if (!std.mem.eql(u8, name, failure)) continue;
+        if (options.only) |name| if (!std.mem.eql(u8, name, failure)) continue;
         const is_power = std.mem.eql(u8, failure, "power");
         for ([_][]const u8{ "behind", "ahead", "own-disk" }) |mode| {
             const run = b.addRunArtifact(programs[0]);
             run.addArtifactArg(if (is_power) programs[1] else journal_exe);
-            run.addArgs(&.{ failure, b.fmt("{d}", .{turns}), mode });
+            run.addArgs(&.{ failure, b.fmt("{d}", .{options.turns}), mode });
             // One after the other: with six nodes at once the elections would be about the machine.
             if (before) |other| run.step.dependOn(other);
             before = &run.step;
