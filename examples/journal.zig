@@ -24,6 +24,7 @@
 //! `--snapshot-every 64` takes a snapshot whenever 64 entries of the log can go.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const synod = @import("synod");
 const synod_strata = @import("synod_strata");
 const Allocator = std.mem.Allocator;
@@ -338,7 +339,7 @@ pub fn main(init: std.process.Init) !void {
     node.journal = .{ .io = io, .gpa = gpa };
     defer node.journal.text.deinit(gpa);
     try Io.Dir.cwd().createDirPath(io, arguments.dir);
-    var dir = try Io.Dir.cwd().openDir(io, arguments.dir, .{});
+    var dir = try Io.Dir.cwd().openDir(io, arguments.dir, .{ .iterate = true });
     defer dir.close(io);
     const iterate: Io.Dir.CreateDirPathOpenOptions = .{ .open_options = .{ .iterate = true } };
     var log_dir = try dir.createDirPathOpen(io, "log", iterate);
@@ -347,6 +348,12 @@ pub fn main(init: std.process.Init) !void {
     defer snapshots_dir.close(io);
     if (arguments.own_disk) node.journal.own_disk = try .open(&node.journal, dir);
     defer if (node.journal.own_disk) |own| own.file.close(io);
+    // What these directories and the file have after a power cut helps nobody if they are gone.
+    try dir_sync(io, dir);
+    const parent_path = std.fs.path.dirname(arguments.dir) orelse ".";
+    var parent = try Io.Dir.cwd().openDir(io, parent_path, .{ .iterate = true });
+    defer parent.close(io);
+    try dir_sync(io, parent);
     try node.log.open(io, gpa, log_dir, .{
         .limits = log_limits,
         .sync_policy = .full_fsync,
@@ -378,6 +385,13 @@ pub fn main(init: std.process.Init) !void {
     defer node.host.deinit(gpa);
     node.journal.restored = 0; // Its own does not count.
     try serve(io, node, &arguments);
+}
+
+/// Whatever was made in `dir`, opened to be iterated, is there after a power cut too.
+fn dir_sync(io: Io, dir: Io.Dir) !void {
+    if (builtin.os.tag == .windows) return;
+    const file: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    try file.sync(io);
 }
 
 fn options_of(arguments: *const Arguments) synod.host.Options {

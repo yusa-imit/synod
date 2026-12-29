@@ -5,7 +5,8 @@
 //!   zig build            — build library + CLI
 //!   zig build test       — run all unit tests
 //!   zig build test-strata — run only those of the adapter on strata
-//!   zig build test-kill  — kill the leader of three processes 100 times, 3 ways (-- KILLS)
+//!   zig build test-failures — stop the leader of three processes in 5 ways (-Dturns=N,
+//!                          -Dfailure=kill|freeze|cut|slow|power)
 //!   zig build examples   — build the examples into zig-out/bin
 //!   zig build bench      — run benchmarks (ReleaseFast recommended)
 //!   zig build sim        — seed sweep of the simulator (-Dseeds=N, -Dseed=S, -Dplant=NAME)
@@ -36,6 +37,9 @@ pub fn build(b: *std.Build) void {
 
     // Simulator seed sweep
     add_sim_step(b, mod, target, tests.step);
+
+    // What tests stop servers with, a module of its own
+    add_failures_module(b, target);
 
     // The adapter on strata, a module of its own
     add_strata_module(b, mod, target, optimize, tests.step);
@@ -232,54 +236,89 @@ fn add_strata_module(
         .imports = imports,
     });
     adapter.addImport("strata", strata.module("strata"));
-    add_journal_steps(b, target, optimize, &.{
-        .{ .name = "synod", .module = mod },
-        .{ .name = "synod_strata", .module = adapter },
-    }, test_step);
+    const journal = b.createModule(.{
+        .root_source_file = b.path("examples/journal.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "synod", .module = mod },
+            .{ .name = "synod_strata", .module = adapter },
+        },
+    });
+    add_failures_steps(b, target, optimize, journal, strata.module("strata"), test_step);
 }
 
-/// The example, a journal on three machines, and the test that kills its leader again and again.
-fn add_journal_steps(
+const failures_root = "src/failures.zig";
+
+/// `synod_failures`: runs a group of servers as processes and stops them again and again, for the
+/// tests of programs that use synod (`src/failures.zig`). Whoever cuts the power too adds the
+/// import of strata.
+fn add_failures_module(b: *std.Build, target: std.Build.ResolvedTarget) void {
+    _ = b.addModule("synod_failures", .{
+        .root_source_file = b.path(failures_root),
+        .target = target,
+    });
+}
+
+/// The example, a journal on three machines, and the test that stops its leader again and again.
+fn add_failures_steps(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-    imports: []const std.Build.Module.Import,
+    journal: *std.Build.Module,
+    strata: *std.Build.Module,
     test_step: *std.Build.Step,
 ) void {
-    const journal = b.addExecutable(.{
-        .name = "journal",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/journal.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = imports,
-        }),
+    const failures = b.createModule(.{
+        .root_source_file = b.path(failures_root),
+        .target = target,
+        .optimize = optimize,
     });
-    const examples_step = b.step("examples", "Build the examples into zig-out/bin");
-    examples_step.dependOn(&b.addInstallArtifact(journal, .{}).step);
+    failures.addImport("strata", strata);
+    const tests = b.addTest(.{ .root_module = failures });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    const kill = b.addExecutable(.{
-        .name = "journal-kill",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/journal_kill.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    const kill_step = b.step("test-kill", "Kill the leader of three processes 100 times, 3 ways");
-    var before: ?*std.Build.Step = null;
-    for ([_][]const u8{ "behind", "ahead", "own-disk" }) |mode| {
-        const run_kill = b.addRunArtifact(kill);
-        run_kill.addArtifactArg(journal);
-        run_kill.addArg(mode);
-        run_kill.addPassthruArgs();
-        // One after the other: with six nodes at once the elections would be about the machine.
-        if (before) |step| run_kill.step.dependOn(step);
-        before = &run_kill.step;
-        kill_step.dependOn(&run_kill.step);
+    const journal_exe = b.addExecutable(.{ .name = "journal", .root_module = journal });
+    const examples_step = b.step("examples", "Build the examples into zig-out/bin");
+    examples_step.dependOn(&b.addInstallArtifact(journal_exe, .{}).step);
+
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "synod_failures", .module = failures },
+        .{ .name = "journal", .module = journal },
+    };
+    var programs: [2]*std.Build.Step.Compile = undefined;
+    for (&programs, [_][]const u8{ "journal_failures", "journal_power" }) |*program, name| {
+        program.* = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})),
+                .target = target,
+                .optimize = optimize,
+                .imports = imports,
+                // `power` ends a process with it
+                .link_libc = true,
+            }),
+        });
+        test_step.dependOn(&program.*.step);
     }
-    test_step.dependOn(&journal.step);
-    test_step.dependOn(&kill.step);
+    const turns = b.option(u32, "turns", "How often test-failures stops it (default 100)") orelse
+        100;
+    const only = b.option([]const u8, "failure", "The only way in which test-failures does that");
+    const step = b.step("test-failures", "Stop the leader of three processes again and again");
+    var before: ?*std.Build.Step = null;
+    for ([_][]const u8{ "kill", "freeze", "cut", "slow", "power" }) |failure| {
+        if (only) |name| if (!std.mem.eql(u8, name, failure)) continue;
+        const is_power = std.mem.eql(u8, failure, "power");
+        for ([_][]const u8{ "behind", "ahead", "own-disk" }) |mode| {
+            const run = b.addRunArtifact(programs[0]);
+            run.addArtifactArg(if (is_power) programs[1] else journal_exe);
+            run.addArgs(&.{ failure, b.fmt("{d}", .{turns}), mode });
+            // One after the other: with six nodes at once the elections would be about the machine.
+            if (before) |other| run.step.dependOn(other);
+            before = &run.step;
+            step.dependOn(&run.step);
+        }
+    }
 }
 
 fn add_docs_step(b: *std.Build, mod_tests: *std.Build.Step.Compile) void {

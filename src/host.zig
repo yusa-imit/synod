@@ -119,6 +119,8 @@ pub const Deps = struct {
     /// Carries the files of snapshots. `tcp.Transport` is both.
     file_transport: interfaces.FileTransport,
     /// For the files of snapshots and nothing else, opened to be iterated. Open until `deinit`.
+    /// Whoever makes it has to sync the directory it is in, or a power cut can take it away with
+    /// the snapshot that the log goes on from.
     dir: Io.Dir,
     application: Application,
 };

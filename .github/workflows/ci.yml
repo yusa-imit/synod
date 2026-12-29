@@ -35,8 +35,6 @@ jobs:
         run: zig build test
       - name: Bench (compile + smoke run)
         run: zig build bench -- __ci_no_match__
-      - name: Kill the leader of three processes 100 times
-        run: timeout 600 zig build test-kill -Doptimize=ReleaseSafe
       - name: Simulator sweep (1000 seeds)
         run: zig build sim -Dseeds=1000
       - name: Simulator sweep with the settings of zoltraak (100 seeds)
@@ -56,6 +54,26 @@ jobs:
           catches ack_uncommitted Linearizability
           catches stale_read Linearizability
           catches held_drifts StateMachineSafety
+
+  # The journal of examples/ on three processes, in its three modes.
+  failures:
+    name: Stop the leader (${{ matrix.failure }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        failure: [kill, freeze, cut, slow, power]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+      - name: Clear Zig cache
+        run: rm -rf .zig-cache zig-out
+      - name: Stop the leader of three processes 40 times in each mode
+        run: >
+          zig build test-failures -Dfailure=${{ matrix.failure }} -Dturns=40
+          -Doptimize=ReleaseSafe
 
   cross-compile:
     name: Cross-compile (${{ matrix.target }})

@@ -22,8 +22,9 @@ and apply, snapshots, joint-consensus membership and ReadIndex. CI runs 1000 see
 for every change (`zig build sim -Dseeds=N`) and checks that it catches faults that are planted.
 `synod_strata.DiskLog` keeps a node's votes, log and snapshot on a disk, and `tcp.Transport` carries
 messages between machines. `host.Host` runs a node with all of these for a program: see
-`examples/journal.zig`, a journal on three machines. `zig build test-kill` kills its leader 100
-times while clients write, and no line that was said to be safe may be gone. An application may do
+`examples/journal.zig`, a journal on three machines. `zig build test-failures` kills or freezes its
+leader, or cuts its network or its power, again and again while clients write, and no line that was
+said to be safe may be gone. An application may do
 what a command says first and put what it has changed into the log, as a database has to, and
 snapshots are files that are written and sent while the node goes on (`docs/adr/0013-ahead-and-files.md`).
 One that has its data on a disk itself starts again from there, and is copied only for a node that
@@ -53,6 +54,7 @@ program runs it in production.
 | `synod.store` | In-memory LogStore for tests and simulation. | implemented |
 | `synod.sim` | Deterministic simulation: virtual clock, virtual network (delay, loss, partition, reorder), scenarios, Raft safety invariants, linearizability checker. | implemented |
 | `synod_strata` | `DiskLog`, the LogStore on a disk, in the write-ahead log of strata. A module of its own. | implemented |
+| `synod_failures` | For the tests of programs that use synod: three servers as processes, of which the one that leads is killed, frozen, cut off or without power again and again. A module of its own. | implemented |
 | `synod.adapters` | Opt-in adapters: a Transport on sirocco. | planned |
 
 ## Install
@@ -80,7 +82,7 @@ exe.root_module.addImport("synod_strata", disk);
 ```bash
 zig build            # library + CLI
 zig build test       # unit tests
-zig build test-kill  # kill the leader of three processes 100 times, in three ways
+zig build test-failures  # stop the leader of three processes 100 times in each way
 zig build examples   # examples/journal.zig → zig-out/bin/journal
 zig build bench      # benchmarks
 zig build docs       # API docs → zig-out/docs

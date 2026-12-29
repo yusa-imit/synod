@@ -64,4 +64,4 @@ The host does not start (`LogLost`), and the node has to come back under another
   the next snapshot. Sending it without a file would need its hash and its length before.
 - The tests with a seed run such an application as one of three ways. Its power goes off at a
   restart: what it applied since the last `sync` is there up to a random record. `zig build
-  test-kill` runs the journal with a file of its own (`--own-disk yes`).
+  test-failures` runs the journal with a file of its own (`--own-disk yes`).
