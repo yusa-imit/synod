@@ -26,6 +26,8 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- On macOS, a node could end when another one closed a connection right after it had made it.
+  Setting `TCP_NODELAY` fails there then, and `std.posix` takes that for impossible.
 - `examples/journal.zig` syncs the directories it makes. A power cut could take the one with the
   snapshots away, and the node could not start again then. `Host.Deps.dir` and `DiskLog.open` say now
   that this is up to the program.
