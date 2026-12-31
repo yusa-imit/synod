@@ -38,6 +38,8 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- `Host.wait` never returned on a leader that had left the cluster, for the records that it had taken
+  just before: the others do not talk to it any more. Now it says `RecordUnknown`.
 - On macOS, a node could end when another one closed a connection right after it had made it.
   Setting `TCP_NODELAY` fails there then, and `std.posix` takes that for impossible.
 - `examples/journal.zig` syncs the directories it makes. A power cut could take the one with the
