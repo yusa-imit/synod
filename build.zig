@@ -165,7 +165,8 @@ fn add_sim_step(
     const seed = b.option(u64, "seed", "Replay exactly this seed with `zig build sim`");
     const seed_start = b.option(u64, "seed_start", "First seed of the sweep (default 0)");
     const plant = b.option([]const u8, "plant", "Plant a fault the sweep must catch");
-    const like = b.option([]const u8, "like", "Whose settings the nodes have: stress or zoltraak");
+    const like_help = "Whose settings the nodes have: stress, zoltraak or silica";
+    const like = b.option([]const u8, "like", like_help);
     const jobs = b.option(u32, "jobs", "Seeds to run at the same time (default one per CPU)");
 
     const sim = b.addExecutable(.{
