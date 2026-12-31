@@ -318,6 +318,26 @@ pub fn like_silica(seed: u64, plant: sim.Plant) sim.Options {
     return options;
 }
 
+/// The seed that this thread runs, for an assertion that fails in the core: that ends the program,
+/// and no `Report` is written.
+threadlocal var current: ?struct { seed: u64, config: *const Config } = null;
+
+pub const panic = std.debug.FullPanic(panicked);
+
+fn panicked(message: []const u8, return_address: ?usize) noreturn {
+    @branchHint(.cold);
+    if (current) |run| {
+        // An assertion that fails while this is written must not come here again.
+        current = null;
+        var buffer: [256]u8 = undefined;
+        var line = Io.Writer.fixed(&buffer);
+        const violation = "Panic";
+        write_failure(&line, run.config, run.seed, null, violation) catch {};
+        std.debug.print("{s}", .{line.buffered()});
+    }
+    std.debug.defaultPanic(message, return_address);
+}
+
 /// What the workers of one sweep share.
 const Sweep = struct {
     io: Io,
@@ -343,6 +363,8 @@ const Sweep = struct {
                 .zoltraak => like_zoltraak(seed, config.plant),
                 .silica => like_silica(seed, config.plant),
             };
+            current = .{ .seed = seed, .config = config };
+            defer current = null;
             var report: sim.Report = undefined;
             const run = sim.run_seed(sweep.io, sweep.gpa, &options, config.duration_ms, &report);
             const stats = run catch {
@@ -425,15 +447,26 @@ pub fn write_outcome(out: *Io.Writer, config: *const Config, outcome: *const Out
         },
         .failed => |report| {
             assert(report.seed >= config.seed_first);
-            try out.print("sim: FAIL seed={d} event={d} violation={s}\n", .{
-                report.seed, report.event_index, @errorName(report.violation),
-            });
-            try out.print("sim: replay: zig build sim -Dseed={d}", .{report.seed});
-            if (config.plant != .none) try out.print(" -Dplant={s}", .{@tagName(config.plant)});
-            if (config.like != .stress) try out.print(" -Dlike={s}", .{@tagName(config.like)});
-            try out.print("\n", .{});
+            const violation = @errorName(report.violation);
+            try write_failure(out, config, report.seed, report.event_index, violation);
         },
     }
+}
+
+/// `event` is null if nobody knows at which one it was.
+fn write_failure(
+    out: *Io.Writer,
+    config: *const Config,
+    seed: u64,
+    event: ?u64,
+    violation: []const u8,
+) !void {
+    try out.print("sim: FAIL seed={d}", .{seed});
+    if (event) |index| try out.print(" event={d}", .{index});
+    try out.print(" violation={s}\nsim: replay: zig build sim -Dseed={d}", .{ violation, seed });
+    if (config.plant != .none) try out.print(" -Dplant={s}", .{@tagName(config.plant)});
+    if (config.like != .stress) try out.print(" -Dlike={s}", .{@tagName(config.like)});
+    try out.print("\n", .{});
 }
 
 pub fn main(init: std.process.Init) !void {
