@@ -26,6 +26,10 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Removed
 
+- `synod.membership` (SWIM), `synod.detector` and `synod.clock`, which were names without code. The log
+  says who the members are, and a node that hears nothing from its leader elects another one: neither
+  silica nor zoltraak, not even its cluster, needs more. `raft/membership.zig` is something else and
+  stays.
 - The program `synod`, which could print the version of the library and nothing else. `zig build`
   compiles the library with its tests now, so `zig build -Dtarget=...` checks all of it for a machine
   that is not at hand. The programs that do something are `zig build sim` and the journal of `examples/`.

@@ -42,9 +42,7 @@
 
 ## Phase 5 — SWIM & Clocks
 
-- [ ] 5A `membership/swim.zig`
-- [ ] 5B `detector/phi_accrual.zig`
-- [ ] 5C `clock/hlc.zig`, `clock/lamport.zig`
+Dropped on 2026-12-31: neither silica nor zoltraak uses any of it.
 
 ## Phase 6 — Adapters & Integration
 

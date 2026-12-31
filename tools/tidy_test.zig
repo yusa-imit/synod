@@ -447,15 +447,12 @@ test "tidy: check_banned_pattern returns empty slice when the pattern is absent"
 // bare `check_banned_pattern` call applied to every file — see `core_purity_files` and
 // `is_core_purity_file` above, and their wiring into `check_file()`'s `io_purity_violations`.
 
-test "tidy: is_core_purity_file is true for exactly the five ADR-002 core-purity files" {
+test "tidy: is_core_purity_file is true for exactly the ADR-002 core-purity files" {
     const core_files = [_][]const u8{
         "src/raft.zig",
-        "src/membership.zig",
-        "src/detector.zig",
-        "src/clock.zig",
         "src/log.zig",
     };
-    try testing.expectEqual(@as(usize, 5), tidy.core_purity_files.len);
+    try testing.expectEqual(core_files.len, tidy.core_purity_files.len);
     for (core_files) |path| {
         try testing.expect(tidy.is_core_purity_file(path));
     }
@@ -504,9 +501,9 @@ test "tidy: is_core_purity_file src/raft/ prefix matches only .zig files" {
 }
 
 test "tidy: the whole-path core-purity list is unchanged by the src/raft/ prefix rule" {
-    // The prefix is a second rule, not a sixth list entry: the exact list stays five long and
-    // the near-miss `src/sub/raft.zig` stays outside both rules.
-    try testing.expectEqual(@as(usize, 5), tidy.core_purity_files.len);
+    // The prefix is a second rule, not one more entry of the list: the exact list keeps its
+    // length and the near-miss `src/sub/raft.zig` stays outside both rules.
+    try testing.expectEqual(@as(usize, 2), tidy.core_purity_files.len);
     try testing.expect(tidy.is_core_purity_file("src/raft.zig"));
     try testing.expect(!tidy.is_core_purity_file("src/sub/raft.zig"));
 }
@@ -546,9 +543,6 @@ test "tidy: check_banned_pattern flags std.Io in a src/raft.zig-shaped fixture" 
 test "tidy: check_banned_pattern flags std.Io in each ADR-002 core-purity file" {
     const core_files = [_][]const u8{
         "src/raft.zig",
-        "src/membership.zig",
-        "src/detector.zig",
-        "src/clock.zig",
         "src/log.zig",
     };
     const source = "const x = std.Io.Dir.cwd();\n";
