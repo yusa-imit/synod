@@ -39,6 +39,8 @@ jobs:
         run: zig build sim -Dseeds=1000
       - name: Simulator sweep with the settings of zoltraak (100 seeds)
         run: zig build sim -Dseeds=100 -Dlike=zoltraak
+      - name: Simulator sweep with the settings of silica (100 seeds)
+        run: zig build sim -Dseeds=100 -Dlike=silica
       - name: Simulator sweep catches planted faults
         run: |
           set -o pipefail

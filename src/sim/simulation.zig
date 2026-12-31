@@ -126,12 +126,14 @@ pub const Faults = struct {
 
 /// Seeded proposals (plan 004 item 6; item 10's workload supersedes it): every `[1,
 /// interval_ms_max]` ms one node that believes it leads, picked from the `workload` stream,
-/// proposes `data_bytes` bytes.
+/// proposes `entries_count` entries of `data_bytes` bytes.
 pub const Proposals = struct {
     /// 0 disables proposals.
     interval_ms_max: u32,
     /// `[1, raft.message_limits.entry_bytes_max]` when enabled.
     data_bytes: u8,
+    /// One after the other, as a host does with a record that is longer than an entry.
+    entries_count: u8 = 1,
 
     pub const none: Proposals = .{ .interval_ms_max = 0, .data_bytes = 0 };
 };
@@ -350,6 +352,7 @@ pub const OptionsError = error{
     PartitionDurationInvalid,
     FaultIntervalInvalid,
     ProposalBytesInvalid,
+    ProposalCountInvalid,
     CrashPercentInvalid,
     TornPercentInvalid,
     DownDurationInvalid,
@@ -567,6 +570,7 @@ pub const Simulation = struct {
             const bytes_max = options.raft.message_limits.entry_bytes_max;
             if (options.proposals.data_bytes == 0) return error.ProposalBytesInvalid;
             if (options.proposals.data_bytes > bytes_max) return error.ProposalBytesInvalid;
+            if (options.proposals.entries_count == 0) return error.ProposalCountInvalid;
         }
     }
 
@@ -1133,10 +1137,11 @@ pub const Simulation = struct {
         assert(simulation.heal_at_ms > simulation.virtual_clock.time_ms);
     }
 
-    /// One seeded proposal: a node that believes it leads proposes `data_bytes` bytes (the first
-    /// is a sequence number, wrapping at 256, the rest zero) and the next draw is scheduled
-    /// `[1, interval_ms_max]` ms from now. No leader, `ProposeNotLeader` and `ProposeLogFull`
-    /// are swallowed. Precondition: proposals are on.
+    /// One seeded proposal: a node that believes it leads proposes `entries_count` times
+    /// `data_bytes` bytes (the first is a sequence number, wrapping at 256, the rest zero) and the
+    /// next draw is scheduled `[1, interval_ms_max]` ms from now. No leader, `ProposeNotLeader` and
+    /// `ProposeLogFull` are swallowed, and what is left of the entries is not proposed then.
+    /// Precondition: proposals are on.
     fn propose_draw(simulation: *Simulation, io: Io) Error!void {
         const interval_ms_max: u64 = simulation.options.proposals.interval_ms_max;
         assert(interval_ms_max > 0);
@@ -1159,15 +1164,18 @@ pub const Simulation = struct {
         simulation.propose_seq +%= 1;
         data[0] = simulation.propose_seq;
         const len = simulation.options.proposals.data_bytes;
-        _ = simulation.nodes[slot].driver.propose_more(io, data[0..len]) catch |err| switch (err) {
-            error.ProposeNotLeader, error.ProposeLogFull => return,
-            // `options_validate` bounds `data_bytes` by `entry_bytes_max`: a harness bug.
-            error.ProposeTooLarge => return err,
-            else => return simulation.node_fault(io, slot, err),
-        };
-        simulation.reads_collect(slot);
-        simulation.proposed += 1;
-        _ = try simulation.sync_draw(io, slot);
+        const driver = &simulation.nodes[slot].driver;
+        for (0..simulation.options.proposals.entries_count) |_| {
+            _ = driver.propose_more(io, data[0..len]) catch |err| switch (err) {
+                error.ProposeNotLeader, error.ProposeLogFull => return,
+                // `options_validate` bounds `data_bytes` by `entry_bytes_max`: a harness bug.
+                error.ProposeTooLarge => return err,
+                else => return simulation.node_fault(io, slot, err),
+            };
+            simulation.reads_collect(slot);
+            simulation.proposed += 1;
+            if (!try simulation.sync_draw(io, slot)) return;
+        }
     }
 
     /// After a call that leaves the sync to a later one: whether this node goes on. It has crashed
