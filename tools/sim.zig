@@ -318,7 +318,6 @@ pub fn like_silica(seed: u64, plant: sim.Plant) sim.Options {
     return options;
 }
 
-/// What the workers of one sweep share.
 /// The seed that this thread runs, for an assertion that fails in the core: that ends the program,
 /// and no `Report` is written.
 threadlocal var current: ?struct { seed: u64, config: *const Config } = null;
@@ -339,6 +338,7 @@ fn panicked(message: []const u8, return_address: ?usize) noreturn {
     std.debug.defaultPanic(message, return_address);
 }
 
+/// What the workers of one sweep share.
 const Sweep = struct {
     io: Io,
     gpa: Allocator,
