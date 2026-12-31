@@ -213,7 +213,8 @@ pub const Host = struct {
     ahead_term: ?Term,
     /// Whether what `applied` counts can still grow: false once a later term has begun.
     open: bool,
-    /// Whether some of that term is hidden in a snapshot, so that nobody knows how far it went.
+    /// Whether nobody can say how far that term went: some of it is hidden in a snapshot, or this
+    /// node has left the cluster.
     skipped: bool,
     messages: waiting.List,
     positions: waiting.List,
@@ -728,7 +729,7 @@ pub const Host = struct {
     pub const WaitError = error{
         /// The record is in no log and never will be: another leader came before a majority had it.
         RecordLost,
-        /// This node cannot tell any more what became of it.
+        /// This node cannot tell any more what became of it. It may have left the cluster.
         RecordUnknown,
         /// Nothing is known yet. This node may have lost its majority.
         Timeout,
@@ -1166,7 +1167,7 @@ pub const Host = struct {
         const status = &host.status;
         status.applied = machine.own_applied;
         host.open = machine.term == machine.own_term;
-        host.skipped = machine.own_skipped;
+        host.skipped = machine.own_skipped or (host.open and host.is_out());
         host.positions_settle();
         const begins = ready and machine.own_term != node.term;
         if (status.ready and (!ready or begins)) host.append_end();
@@ -1196,6 +1197,23 @@ pub const Host = struct {
                 .failed => .failed,
             });
         }
+    }
+
+    /// Whether the cluster goes on without this node. It hears of nothing then, not even of what it
+    /// has taken last when it led.
+    fn is_out(host: *const Host) bool {
+        const node = &host.driver.node;
+        if (node.role == .leader) return false;
+        if (node.configuration_index.order(node.commit_index) == .gt) return false;
+        const current = node.configuration_current();
+        const id = node.config.id;
+        return for ([_][]const NodeId{
+            current.voters,
+            current.voters_outgoing,
+            current.learners,
+        }) |nodes| {
+            if (std.mem.findScalar(NodeId, nodes, id) != null) break false;
+        } else true;
     }
 
     fn members_publish(host: *Host) void {

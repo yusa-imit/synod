@@ -734,6 +734,36 @@ test "host: a leader that hears nobody answers no read and no append" {
     try testing.expectError(error.RecordLost, host.settled(position));
 }
 
+test "host: a leader that is let go says that it cannot tell what became of its last records" {
+    var table: Table = undefined;
+    try table.init(2, .behind);
+    defer table.deinit();
+    try table.settle();
+    const leader = for (&table.seats, 0..) |*seat, at| {
+        if (seat.host.status.ready) break at;
+    } else unreachable;
+    const host = &table.seats[leader].host;
+    var others: [nodes_count - 1]NodeId = undefined;
+    for (&others, 1..) |*id, step| id.* = node_of((leader + step) % nodes_count + 1);
+    std.mem.sort(NodeId, &others, {}, is_before);
+    const without: types.Configuration = .{
+        .voters = &others,
+        .voters_outgoing = &.{},
+        .learners = &.{},
+    };
+    try host.driver.conf_change(io, &without);
+    while (host.status.ready) {
+        try table.append(leader);
+        try table.pass(5);
+    }
+    // The others have elected somebody by then, and nobody tells this one of it.
+    for (0..100) |_| try table.pass(5);
+    const last = table.appended.items[table.appended.items.len - 1];
+    try testing.expectEqual(leader, last.seat);
+    try testing.expectError(error.RecordUnknown, host.settled(last.position));
+    try testing.expect(try host.settled(table.appended.items[0].position));
+}
+
 test "host: a log that has run full makes room, though the application is ahead of it" {
     var table: Table = undefined;
     try table.init(3, .ahead);
