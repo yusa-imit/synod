@@ -40,13 +40,15 @@ pub const Like = enum {
     stress,
     /// Those of zoltraak (`src/group.zig` there), see `like_zoltraak`.
     zoltraak,
+    /// Those of silica (`src/server/group.zig` there), see `like_silica`.
+    silica,
 
-    /// Its timeouts are ten times as long as those of the stress preset, and more has to happen
-    /// before a log gives way to a snapshot.
+    /// The timeouts of both are ten times as long as those of the stress preset, and more has to
+    /// happen before a log gives way to a snapshot.
     fn duration_ms(like: Like) u64 {
         return switch (like) {
             .stress => duration_ms_default,
-            .zoltraak => 6 * duration_ms_default,
+            .zoltraak, .silica => 6 * duration_ms_default,
         };
     }
 };
@@ -294,6 +296,28 @@ pub fn like_zoltraak(seed: u64, plant: sim.Plant) sim.Options {
     return options;
 }
 
+/// `like_zoltraak` with what is not the same in silica, which has `raft-log-size` 128mb there. An
+/// entry is a commit or a part of one, and has the pages that it has changed. So its log has room
+/// for few entries, and is always full of bytes long before it is full of entries: that is what
+/// makes a snapshot due. A large commit is up to an eighth of the log, in many entries that come at
+/// once, and the next commit does not wait for it. Snapshots go to files, while the node goes on.
+pub fn like_silica(seed: u64, plant: sim.Plant) sim.Options {
+    var options = like_zoltraak(seed, plant);
+    const raft = &options.raft;
+    const entry_bytes = raft.message_limits.entry_bytes_max;
+    const room_entries = 128;
+    raft.log_bytes_max = room_entries * entry_bytes;
+    options.proposals = .{
+        .interval_ms_max = 40,
+        .data_bytes = @intCast(@min(entry_bytes, std.math.maxInt(u8))),
+        .entries_count = if (seed / 2 % 2 == 0) 1 else room_entries / 8,
+    };
+    options.snapshots_later = raft.snapshot_entries_min > 0;
+    assert(raft.log_bytes_max / entry_bytes < raft.snapshot_entries_min or
+        raft.snapshot_entries_min == 0);
+    return options;
+}
+
 /// What the workers of one sweep share.
 const Sweep = struct {
     io: Io,
@@ -317,6 +341,7 @@ const Sweep = struct {
             const options = switch (config.like) {
                 .stress => stress_options(seed, config.plant),
                 .zoltraak => like_zoltraak(seed, config.plant),
+                .silica => like_silica(seed, config.plant),
             };
             var report: sim.Report = undefined;
             const run = sim.run_seed(sweep.io, sweep.gpa, &options, config.duration_ms, &report);
@@ -540,6 +565,22 @@ test "run_sweep: honest seeds pass and the sweep is not vacuous" {
     try testing.expectEqual(@as(u64, 20), summary.seeds);
     try testing.expect(summary.events > 0);
     try testing.expectEqual(@as(?[]const u8, null), summary.unused());
+}
+
+test "run_sweep: the settings of both databases pass, with a snapshot in each sweep" {
+    for ([_]Like{ .zoltraak, .silica }) |like| {
+        const config: Config = .{
+            .seed_first = 0,
+            .seeds_count = 8,
+            .plant = .none,
+            .like = like,
+            .duration_ms = like.duration_ms() / 3,
+            .jobs = null,
+        };
+        const outcome = run_sweep(testing.io, testing.allocator, &config);
+        try testing.expect(outcome.passed.snapshots > 0);
+        try testing.expect(outcome.passed.crashes > 0);
+    }
 }
 
 test "run_sweep: a planted lost synced write fails with the seed named" {

@@ -7,6 +7,8 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `zig build sim -Dlike=silica` sweeps with the settings of silica, whose entries are pages and whose
+  log is always full of bytes long before it is full of entries.
 - `host.MembersNow.voters_settled` and `raft.Node.voters_settled`: the voters that do not depend on a
   change that is under way.
 - `synod_failures`, a module of its own for the tests of programs that use synod: it runs three

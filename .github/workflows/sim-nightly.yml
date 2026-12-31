@@ -35,7 +35,7 @@ jobs:
           start=$(( $(date -u +%s) / 86400 * SEEDS ))
           echo "seed window: start=$start seeds=$SEEDS plant=$PLANT"
           zig build sim -Dseeds="$SEEDS" -Dseed_start="$start" -Dplant="$PLANT" 2>&1 | tee sweep.log
-      - name: Sweep with the settings of zoltraak
+      - name: Sweeps with the settings of the two databases
         if: ${{ (inputs.plant || 'none') == 'none' }}
         env:
           SEEDS: 2000
@@ -43,4 +43,7 @@ jobs:
           set -o pipefail
           start=$(( $(date -u +%s) / 86400 * SEEDS ))
           echo "seed window: start=$start seeds=$SEEDS"
-          zig build sim -Dseeds="$SEEDS" -Dseed_start="$start" -Dlike=zoltraak 2>&1 | tee like.log
+          for name in zoltraak silica; do
+            zig build sim -Dseeds="$SEEDS" -Dseed_start="$start" -Dlike="$name" 2>&1 |
+              tee -a like.log
+          done

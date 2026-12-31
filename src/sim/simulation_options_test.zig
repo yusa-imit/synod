@@ -87,6 +87,20 @@ test "init: crashes need a down time, down_ms_max 0 with crash_percent above 0 i
     try expect_runs(options);
 }
 
+test "propose: a proposal of several entries proposes them at once" {
+    var options = Options.quiet(4, 3);
+    options.proposals = .{ .interval_ms_max = 100, .data_bytes = 1, .entries_count = 5 };
+    var simulation: Simulation = undefined;
+    try simulation.init(io, gpa, &options);
+    defer simulation.deinit(io, gpa);
+    // Until the first ones, and the log has room for all.
+    while (simulation.stats().proposed == 0) try simulation.step(io);
+    try testing.expectEqual(5, simulation.stats().proposed);
+
+    options.proposals.entries_count = 0;
+    try expect_init_error(options, error.ProposalCountInvalid);
+}
+
 test "propose: data_bytes above 8 up to entry_bytes_max is proposed, not a buffer overrun" {
     var options = Options.quiet(4, 3);
     options.raft.message_limits.entry_bytes_max = 20;
