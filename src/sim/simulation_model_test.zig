@@ -130,6 +130,7 @@ fn run_model(options: *const Options) !Outcome {
         try run_checked(&model, &simulation, at_ms);
     }
     simulation.network.heal();
+    simulation.hand_over_next_ms = std.math.maxInt(u64);
     try run_checked(&model, &simulation, heal_ms);
     try expect_converged(&simulation, count);
     const stats = simulation.stats();

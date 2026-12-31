@@ -65,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        failure: [kill, freeze, cut, slow, power]
+        failure: [kill, freeze, cut, slow, power, stop]
     steps:
       - uses: actions/checkout@v5
       - name: Install Zig

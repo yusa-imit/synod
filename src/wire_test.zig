@@ -71,6 +71,10 @@ const Source = struct {
                 .header = head,
                 .match_index = @fromBackingInt(source.number()),
             } },
+            .timeout_now => .{ .timeout_now = .{
+                .header = head,
+                .last_log_index = @fromBackingInt(source.number()),
+            } },
         };
     }
 

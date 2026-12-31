@@ -7,6 +7,13 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- `Host.hand_over` makes another node lead before this one is stopped, for an update for example. The
+  others did not go on before an election timeout was over. Now they do within a few milliseconds
+  (`docs/adr/0018-handing-over-the-lead.md`). `Driver.hand_over` and `raft.Input.hand_over` are below
+  it, and `Message` has the new kind `timeout_now`. A server of an earlier version does not know it
+  and stays a follower, so the servers of a group can be updated one after the other.
+- `zig build test-failures -Dfailure=stop` ends the leader with `SIGTERM`, and says how long nobody led.
+  `cut` now and then cuts the next leader off before it has done anything.
 - `zig build sim -Dlike=silica` sweeps with the settings of silica, whose entries are pages and whose
   log is always full of bytes long before it is full of entries.
 - `host.MembersNow.voters_settled` and `raft.Node.voters_settled`: the voters that do not depend on a

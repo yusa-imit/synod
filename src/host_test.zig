@@ -1316,15 +1316,24 @@ const Writer = struct {
 };
 
 test "host: many tasks write while nodes lose the others" {
-    try writers_run(.behind);
+    try writers_run(.behind, .cut);
+}
+
+test "host: many tasks write while leaders give their place away" {
+    try writers_run(.behind, .hand_over);
+}
+
+test "host: the same with an application that is ahead, and with one that has a disk" {
+    try writers_run(.ahead, .hand_over);
+    try writers_run(.kept, .hand_over);
 }
 
 test "host: many tasks do things and append them, while nodes lose the others" {
-    try writers_run(.ahead);
+    try writers_run(.ahead, .cut);
 }
 
 test "host: many tasks write to an application with a disk of its own, while nodes lose others" {
-    try writers_run(.kept);
+    try writers_run(.kept, .cut);
 }
 
 test "host: a cluster takes members in and lets others go, while many tasks write" {
@@ -1406,7 +1415,10 @@ fn members_change(members: []Member, wanted: []const NodeId) !void {
     return error.TestMembersNotChanged;
 }
 
-fn writers_run(way: Way) !void {
+/// What happens to the leader now and then: it hears nobody, or it gives its place away.
+const Trouble = enum { cut, hand_over };
+
+fn writers_run(way: Way, trouble: Trouble) !void {
     var members: [nodes_count]Member = undefined;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1426,11 +1438,16 @@ fn writers_run(way: Way) !void {
         };
         task.* = try io.concurrent(writer_run, .{ writer, seed });
     }
-    // Now and then the leader hears nobody.
+    var term_first: types.Term = .zero;
     for (0..3) |_| {
         try socket.timeout_of(300).sleep(io);
         for (&members) |*member| {
             if (!member.host.status_now().ready) continue;
+            if (term_first == .zero) term_first = member.host.leadership().term;
+            if (trouble == .hand_over) {
+                try hand_over_check(member, &members);
+                break;
+            }
             member.transport.stop();
             try socket.timeout_of(250).sleep(io);
             try member.transport.start(&member.server, member.host.receiver());
@@ -1449,6 +1466,27 @@ fn writers_run(way: Way) !void {
         try testing.expectError(error.HostStopped, member.host.append_now("12345678"));
     }
     try writers_check(&writers, &all);
+    // Nothing is lost by it, unless there was another change of the leader than those three. An
+    // application that is ahead may have been admitted just before.
+    const term_last = members[0].host.leadership().term;
+    if (trouble != .hand_over or way == .ahead) return;
+    if (@backingInt(term_last) != @backingInt(term_first) + 3) return;
+    for (&writers) |*writer| try testing.expectEqual(0, writer.lost.items.len);
+}
+
+/// `member`, which leads, gives its place away while many write.
+fn hand_over_check(member: *Member, members: []Member) !void {
+    const before = member.host.leadership();
+    try testing.expect(try member.host.hand_over(socket.timeout_of(10_000)));
+    const after = member.host.leadership();
+    try testing.expect(after.term.order(before.term) == .gt);
+    try testing.expect(after.leader != node_of(member.id));
+    try testing.expect(!member.host.leads());
+    // Whoever leads now takes records soon.
+    const next = &members[@intCast(@backingInt(after.leader) - 1)].host;
+    while (next.leadership().term == after.term and !next.leads()) {
+        try socket.timeout_of(1).sleep(io);
+    }
 }
 
 fn writer_run(writer: *Writer, seed: u64) anyerror!void {

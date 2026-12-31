@@ -5,8 +5,8 @@
 //!   zig build            — compile the library and its tests, for any -Dtarget
 //!   zig build test       — run all unit tests
 //!   zig build test-strata — run only those of the adapter on strata
-//!   zig build test-failures — stop the leader of three processes in 5 ways (-Dturns=N,
-//!                          -Dfailure=kill|freeze|cut|slow|power)
+//!   zig build test-failures — stop the leader of three processes in 6 ways (-Dturns=N,
+//!                          -Dfailure=kill|freeze|cut|slow|power|stop)
 //!   zig build examples   — build the examples into zig-out/bin
 //!   zig build bench      — run benchmarks (ReleaseFast recommended)
 //!   zig build sim        — seed sweep of the simulator (-Dseeds=N, -Dseed=S, -Dplant=NAME)
@@ -280,7 +280,7 @@ fn add_failures_steps(
     }
     const step = b.step("test-failures", "Stop the leader of three processes again and again");
     var before: ?*std.Build.Step = null;
-    for ([_][]const u8{ "kill", "freeze", "cut", "slow", "power" }) |failure| {
+    for ([_][]const u8{ "kill", "freeze", "cut", "slow", "power", "stop" }) |failure| {
         if (options.only) |name| if (!std.mem.eql(u8, name, failure)) continue;
         const is_power = std.mem.eql(u8, failure, "power");
         for ([_][]const u8{ "behind", "ahead", "own-disk" }) |mode| {

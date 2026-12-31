@@ -1,7 +1,7 @@
 //! `synod_failures`: runs three servers as a group, and stops the one that leads again and again
 //! while clients work. For the tests of programs that use synod (ADR-016).
 //!
-//!     PROGRAM-failures SERVER kill|freeze|cut|slow|power [TURNS [OPTIONS...]]
+//!     PROGRAM-failures SERVER kill|freeze|cut|slow|power|stop [TURNS [OPTIONS...]]
 //!
 //! `kill` is `kill -9`, and the server starts again later. Now and then a second one goes with it,
 //! or it stays away until it can only go on from the data of another one. `freeze` stops all of a
@@ -10,7 +10,9 @@
 //! between it and the others, in one direction or in both, while clients still reach it. `slow` is
 //! `kill` in a network where an answer takes longer than the leader waits before it asks again.
 //! `power` cuts the power, of all three at once every other time: what no sync had brought to a
-//! disk may be gone there. SERVER has to be a program that `power.run` runs then.
+//! disk may be gone there. SERVER has to be a program that `power.run` runs then. `stop` tells
+//! the server to end, as for an update: it should give its place to another one first, and the
+//! test says how long nobody led.
 //!
 //! What a client is told has to be true from then on, whoever leads, and in the end all three have
 //! the same data. `Program` says how to start a server and to ask it something. `Work` is what the
@@ -41,6 +43,7 @@ pub const Wire = @import("failures/wire.zig").Wire;
 pub const nodes_count = cluster_mod.nodes_count;
 pub const now_ms = cluster_mod.now_ms;
 pub const patience_ms = cluster_mod.patience_ms;
+pub const server_listen = cluster_mod.server_listen;
 /// Needs the module `strata`, which whoever uses it adds to this one.
 pub const power = @import("failures/power.zig");
 
@@ -52,9 +55,9 @@ const slow_ms = 20;
 /// are new servers after so many of them.
 const power_cuts_max = 10;
 
-pub const Failure = enum { kill, freeze, cut, slow, power };
+pub const Failure = enum { kill, freeze, cut, slow, power, stop };
 
-const Totals = struct { lasted_ms: u64 = 0, done_count: u64 = 0 };
+const Totals = struct { lasted_ms: u64 = 0, done_count: u64 = 0, leaderless_ms: u64 = 0 };
 
 /// The main function of a test.
 pub fn run(comptime Work: type, program: *const Program, init: std.process.Init) !void {
@@ -79,6 +82,11 @@ pub fn run(comptime Work: type, program: *const Program, init: std.process.Init)
     say(init.io, "{t}: {d} turns in {d} s, {d} replies\n", .{
         failure, turns_count, totals.lasted_ms / 1000, totals.done_count,
     });
+    if (failure == .stop and turns_count > 0) {
+        say(init.io, "stop: another one led after {d} ms on average\n", .{
+            totals.leaderless_ms / turns_count,
+        });
+    }
 }
 
 /// Three servers from their first start to their end.
@@ -133,6 +141,7 @@ fn trial_run(
     try work.check();
     try same_check(cluster);
     totals.done_count += cluster.done_count.load(.monotonic);
+    totals.leaderless_ms += cluster.leaderless_ms;
     for (&cluster.nodes) |*node| try cluster.kill(node);
     try Io.Dir.cwd().deleteTree(io, root);
 }
@@ -173,13 +182,16 @@ fn turns_run(cluster: *Cluster, work: anytype, trial: *const Trial, random: std.
 fn turns_loop(cluster: *Cluster, work: anytype, trial: *const Trial, random: std.Random) !void {
     for (0..trial.turns_count) |turn| {
         if (!cluster.goes_on()) return;
-        try cluster.done_wait(random.uintLessThan(u64, 300));
+        // Now and then the next leader is gone before it has done anything.
+        const is_hasty = trial.failure == .cut and random.uintLessThan(u32, 3) == 0;
+        try cluster.done_wait(if (is_hasty) 0 else random.uintLessThan(u64, 300));
         const leader = try cluster.leader_wait(null);
         switch (trial.failure) {
             .kill, .slow => try kill_turn(cluster, work, random, leader, turn),
             .freeze => try freeze_turn(cluster, random, leader),
             .cut => try cut_turn(cluster, random, leader),
             .power => try power_turn(cluster, work, random, leader, turn),
+            .stop => try stop_turn(cluster, random, leader),
         }
     }
     try cluster.done_wait(500);
@@ -264,7 +276,18 @@ fn cut_turn(cluster: *Cluster, random: std.Random, leader: *Node) !void {
     cluster.cut(leader, which != 1, which != 2);
     defer cluster.cut(leader, false, false);
     _ = try cluster.leader_wait(leader);
+    const is_hasty = random.uintLessThan(u32, 3) == 0;
+    try cluster.done_wait(if (is_hasty) 0 else random.uintLessThan(u64, 200));
+}
+
+fn stop_turn(cluster: *Cluster, random: std.Random, leader: *Node) !void {
+    const start_ms = now_ms(cluster.io);
+    try Cluster.signal(leader, .TERM);
+    _ = try cluster.leader_wait(leader);
+    cluster.leaderless_ms += now_ms(cluster.io) - start_ms;
+    try cluster.end_wait(leader);
     try cluster.done_wait(random.uintLessThan(u64, 200));
+    try cluster.start(leader);
 }
 
 /// All servers have the same data, though two of them are a little behind.

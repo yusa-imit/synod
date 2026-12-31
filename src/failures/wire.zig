@@ -1,6 +1,7 @@
 //! The network between two servers, which can be slow or gone in one direction or in both.
 
 const std = @import("std");
+const posix = std.posix;
 const Io = std.Io;
 
 /// The way from one server to another. What goes through a wire that is cut waits in it.
@@ -49,11 +50,19 @@ pub const Wire = struct {
         const address: Io.net.IpAddress = .{ .ip4 = .loopback(wire.to_port) };
         const to = address.connect(wire.io, .{ .mode = .stream }) catch return;
         defer to.close(wire.io);
+        for ([_]Io.net.Stream{ from, to }) |stream| pass_at_once(stream);
         var answers = wire.io.concurrent(pump, .{ wire.back, to, from }) catch return;
         defer answers.cancel(wire.io);
         wire.pump(from, to);
         // Nothing comes from the other side any more either
         to.shutdown(wire.io, .both) catch {};
+    }
+
+    /// A second message would wait until the first one has been acknowledged, which takes 40 ms.
+    fn pass_at_once(stream: Io.net.Stream) void {
+        const on = std.mem.toBytes(@as(c_int, 1));
+        const level = posix.IPPROTO.TCP;
+        _ = posix.system.setsockopt(stream.socket.handle, level, posix.TCP.NODELAY, &on, on.len);
     }
 
     fn pump(wire: *Wire, from: Io.net.Stream, to: Io.net.Stream) void {

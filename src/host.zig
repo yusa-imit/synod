@@ -166,6 +166,8 @@ pub const Host = struct {
     read_last: u64,
     /// The driver had no room for another read, so this waits for something to happen first.
     read_full: bool,
+    /// Another node has been told to lead, and is not told again before this time.
+    left_until_ms: u64,
     /// The snapshot that is being written, but for its `state`.
     job: Job,
     /// It has been written, and waits until all that is in it is in the log for good.
@@ -209,6 +211,10 @@ pub const Host = struct {
     gathered: std.ArrayList(u8),
     /// The application has done something that could not be appended (`Options.ahead`).
     astray: bool,
+    /// How many wait in `hand_over`. While there are some this node takes nothing more.
+    leaving: u32,
+    /// One of them has just come, and `run` has yet to see it.
+    leaving_new: bool,
     /// The term whose whole stream the application has, up to `appended`, and nothing after it.
     ahead_term: ?Term,
     /// Whether what `applied` counts can still grow: false once a later term has begun.
@@ -452,6 +458,7 @@ pub const Host = struct {
             .proposed = 0,
             .read_last = 0,
             .read_full = false,
+            .left_until_ms = 0,
             .job = .nothing,
             .job_waits = false,
             .members = .{},
@@ -483,6 +490,8 @@ pub const Host = struct {
             .ready = .init(false),
             .gathered = .empty,
             .astray = false,
+            .leaving = 0,
+            .leaving_new = false,
             .ahead_term = null,
             .open = false,
             .skipped = false,
@@ -564,6 +573,51 @@ pub const Host = struct {
         host.leadership_changed.broadcast(host.io);
     }
 
+    /// Makes another node lead, if this one does, and returns whether one leads. For a program that
+    /// is about to stop: the others would find out only after an election timeout, and nobody would
+    /// take a write meanwhile.
+    ///
+    /// From the call on this node takes nothing more (`NotLeader`), but what it has taken before
+    /// goes into the log first. Only what an application that is ahead was admitted to do is still
+    /// taken, and may be lost. After the return this node takes records again if it leads.
+    pub fn hand_over(
+        host: *Host,
+        timeout: Io.Timeout,
+    ) (error{HostStopped} || Io.Cancelable)!bool {
+        const io = host.io;
+        const deadline = timeout.toDeadline(io);
+        try host.mutex.lock(io);
+        defer host.mutex.unlock(io);
+        host.leaving += 1;
+        host.leaving_new = true;
+        host.leaving_changed();
+        defer {
+            host.leaving -= 1;
+            host.leaving_changed();
+        }
+        while (true) {
+            if (host.phase != .running) return error.HostStopped;
+            const self = host.options.raft.id;
+            const leader = host.status.node.leader;
+            if (leader != .none and leader != self) return true;
+            if (leader == self and host.members_len.voters == 1) return false; // There is no other.
+            const changed = &host.leadership_changed;
+            changed.waitTimeout(io, &host.mutex, deadline) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.Timeout => return false,
+            };
+        }
+    }
+
+    /// Precondition: `mutex` held.
+    fn leaving_changed(host: *Host) void {
+        const ready = host.status.ready and !host.astray and host.leaving == 0;
+        host.ready.store(ready, .release);
+        host.leadership_changed.broadcast(host.io);
+        host.room.broadcast(host.io);
+        host.work.signal(host.io);
+    }
+
     /// Takes the messages and files that a `tcp.Transport` receives.
     pub fn receiver(host: *Host) tcp.Receiver {
         return .{ .ptr = host, .vtable = &.{
@@ -586,7 +640,7 @@ pub const Host = struct {
 
     fn leadership_locked(host: *const Host) Leadership {
         const node = &host.status.node;
-        const ready = host.status.ready and !host.astray;
+        const ready = host.status.ready and !host.astray and host.leaving == 0;
         return .{ .term = node.term, .leader = node.leader, .ready = ready };
     }
 
@@ -614,7 +668,7 @@ pub const Host = struct {
         if (!host.leads()) return .not_leader;
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
-        if (!host.status.ready) return .not_leader;
+        if (!host.status.ready or host.leaving > 0) return .not_leader;
         const full = host.gathered.items.len >= host.options.gather_bytes_max;
         return if (full) .wait_for_room else .admitted;
     }
@@ -668,6 +722,8 @@ pub const Host = struct {
         if (record.len > host.options.record_bytes_max) return error.RecordTooLong;
         if (host.phase != .running) return error.HostStopped;
         if (!host.status.ready or host.astray) return error.NotLeader;
+        // One that is ahead has done it already.
+        if (host.leaving > 0 and !host.options.ahead) return error.NotLeader;
         if (term) |some| if (some != host.status.term) return error.NotLeader;
         return host.put(record);
     }
@@ -701,7 +757,7 @@ pub const Host = struct {
     fn room_wait_locked(host: *Host) AppendError!void {
         while (true) {
             if (host.phase != .running) return error.HostStopped;
-            if (!host.status.ready) return error.NotLeader;
+            if (!host.status.ready or host.leaving > 0) return error.NotLeader;
             if (host.gathered.items.len < host.options.gather_bytes_max) return;
             try host.room.wait(host.io, &host.mutex);
         }
@@ -922,7 +978,7 @@ pub const Host = struct {
     }
 
     fn has_work(host: *const Host) bool {
-        if (host.messages.first != null or host.change != null) return true;
+        if (host.messages.first != null or host.change != null or host.leaving_new) return true;
         switch (host.job.state) {
             .none, .wanted, .held, .writing => {},
             .written => if (!host.job_waits) return true,
@@ -959,6 +1015,7 @@ pub const Host = struct {
         try host.members_follow();
         try host.propose();
         try host.read_ask();
+        try host.leave();
     }
 
     fn messages_take(host: *Host) ?*Waiter {
@@ -1064,6 +1121,25 @@ pub const Host = struct {
         try host.stepped();
     }
 
+    /// Tells another node to lead (`hand_over`) once all that was taken here is in the log. Every
+    /// turn tries again until one has all of the log, and every tick after that, for the message
+    /// may be lost.
+    fn leave(host: *Host) Driver.Fault!void {
+        const io = host.io;
+        const now_ms = host.driver.deps.clock.now_ms();
+        {
+            host.mutex.lockUncancelable(io);
+            defer host.mutex.unlock(io);
+            host.leaving_new = false;
+            if (host.leaving == 0 or !host.status.ready) return;
+            if (host.gathered.items.len > 0) return;
+        }
+        if (host.outgoing_at < host.outgoing.items.len) return;
+        if (now_ms < host.left_until_ms) return;
+        if (try host.driver.hand_over(io)) host.left_until_ms = now_ms + host.options.tick_ms;
+        try host.stepped();
+    }
+
     fn read_postpone(host: *Host) void {
         host.mutex.lockUncancelable(host.io);
         defer host.mutex.unlock(host.io);
@@ -1100,7 +1176,7 @@ pub const Host = struct {
             defer host.mutex.unlock(host.io);
             if (host.wanted_len > 0) host.members.want(host.wanted[0..host.wanted_len]);
             const status = &host.status;
-            if (!status.ready or host.members.wanted_len == 0) return;
+            if (!status.ready or host.members.wanted_len == 0 or host.leaving > 0) return;
             const current = node.configuration_current();
             if (current.voters_outgoing.len > 0) return;
             if (status.node.configuration_index.order(status.node.commit_index) == .gt) return;
@@ -1184,7 +1260,7 @@ pub const Host = struct {
         }
         const leadership_before = host.leadership_locked();
         status.ready = ready;
-        host.ready.store(ready and !host.astray, .release);
+        host.ready.store(ready and !host.astray and host.leaving == 0, .release);
         status.node = node;
         host.peers_len = host.driver.node.peers_progress(&host.peers).len;
         host.members_publish();

@@ -93,6 +93,8 @@ pub const Cluster = struct {
     avoided: std.atomic.Value(u32) = .init(0),
     /// How often a client was told that something is done.
     done_count: std.atomic.Value(u64) = .init(0),
+    /// How long it took all in all until another server led, after one was told to end.
+    leaderless_ms: u64 = 0,
 
     /// Give each server a directory in `root` and its ports. None is started yet.
     pub fn prepare(
@@ -189,6 +191,13 @@ pub const Cluster = struct {
         if (term != .signal) return error.ServerEndedByItself;
     }
 
+    /// Wait until `node`, which was told to end, has done so.
+    pub fn end_wait(cluster: *Cluster, node: *Node) !void {
+        const term = try node.child.?.wait(cluster.io);
+        node.child = null;
+        if (term != .exited or term.exited != 0) return error.ServerFailedToEnd;
+    }
+
     /// End all of `nodes` at the same moment, and leave them with what their disks may have then.
     /// They have to be programs that `power.run` runs.
     pub fn power_cut(cluster: *Cluster, nodes: []const *Node, random: std.Random) !void {
@@ -262,7 +271,7 @@ pub fn now_ms(io: Io) u64 {
 
 /// At a port that the system does not give to clients. Otherwise one of them could have it while a
 /// server is not there, which could not come back then.
-fn server_listen(io: Io) !Io.net.Server {
+pub fn server_listen(io: Io) !Io.net.Server {
     while (true) {
         var number: u16 = undefined;
         io.random(std.mem.asBytes(&number));
