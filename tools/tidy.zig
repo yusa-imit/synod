@@ -277,10 +277,7 @@ pub const wire_struct_names = [_][]const u8{ "Message", "Entry", "HardState", "S
 /// excluded. Every `.zig` file under `core_purity_dir` (`src/raft/`, plan 003 item 2A-i) is
 /// core-purity too, by prefix rather than by list entry, so a new file there is covered
 /// without editing this list.
-pub const core_purity_files = [_][]const u8{
-    "src/raft.zig",  "src/membership.zig", "src/detector.zig",
-    "src/clock.zig", "src/log.zig",
-};
+pub const core_purity_files = [_][]const u8{ "src/raft.zig", "src/log.zig" };
 
 /// Directory prefix whose `.zig` files are all core-purity (anchored at the start of `path`).
 pub const core_purity_dir = "src/raft/";
@@ -291,7 +288,7 @@ pub const core_purity_dir = "src/raft/";
 /// `src/raftx/a.zig`, `other/src/raft/a.zig` and `src/raft/notes.txt` are `false`).
 pub fn is_core_purity_file(path: []const u8) bool {
     assert(path.len > 0);
-    comptime assert(core_purity_files.len == 5);
+    comptime assert(core_purity_files.len == 2);
 
     for (core_purity_files) |core_path| {
         if (std.mem.eql(u8, path, core_path)) return true;

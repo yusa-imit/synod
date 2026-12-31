@@ -14,17 +14,17 @@ synod는 이 코어를 **한 번**, **결정론적 시뮬레이션으로 검증�
 ## 2. 목표 (Goals)
 
 1. **Raft 완전 구현**: 선출, 로그 복제, 스냅샷, 조인트 합의 멤버십 변경, PreVote, 리더 리스(read-index / lease read)
-2. **멤버십 & 장애 감지**: SWIM 가십 프로토콜 + φ-accrual 장애 감지기
-3. **I/O 무관 코어**: 코어는 순수 상태기계 (`step(msg) -> []Effect`). 네트워크·디스크·시계는 인터페이스로 주입
-4. **결정론적 시뮬레이션 테스트**: 가상 시계 + 가상 네트워크(지연, 분할, 재정렬, 유실)로 수백만 시나리오를 초 단위로 실행
-5. **어댑터**: sirocco(Transport), strata(LogStore) 어댑터를 제공하되 코어는 이들에 의존하지 않음
-6. **제로 의존성 코어**: `synod` 모듈 자체는 Zig std만 사용
+2. **I/O 무관 코어**: 코어는 순수 상태기계 (`step(msg) -> []Effect`). 네트워크·디스크·시계는 인터페이스로 주입
+3. **결정론적 시뮬레이션 테스트**: 가상 시계 + 가상 네트워크(지연, 분할, 재정렬, 유실)로 수백만 시나리오를 초 단위로 실행
+4. **어댑터**: sirocco(Transport), strata(LogStore) 어댑터를 제공하되 코어는 이들에 의존하지 않음
+5. **제로 의존성 코어**: `synod` 모듈 자체는 Zig std만 사용
 
 ## 3. 비목표 (Non-Goals)
 
 - Paxos/EPaxos 계열 — Raft만 (필요 시 v2)
 - 분산 트랜잭션(2PC/Percolator) — 상위 레이어
 - 서비스 디스커버리 UI/CLI — 소비자 프로젝트 몫
+- SWIM 멤버십, φ-accrual 장애 감지기, HLC와 Lamport 시계 — silica도 zoltraak도 쓰지 않는다. 멤버는 Raft의 로그가 정하고, 장애는 선출 타이머가 알고, zoltraak의 클러스터도 슬롯의 주인을 로그에 적는다 (2026-12-31)
 
 ## 4. 아키텍처
 
@@ -34,10 +34,6 @@ synod는 이 코어를 **한 번**, **결정론적 시뮬레이션으로 검증�
 ├───────────────────────────────────────────────────┤
 │ raft: Node (state machine) · Log · Snapshot ·      │
 │       Membership (joint) · ReadIndex · Lease       │
-├─────────────────────┬─────────────────────────────┤
-│ membership: SWIM    │ detector: PhiAccrual        │
-├─────────────────────┴─────────────────────────────┤
-│ clock: HLC · Lamport · Monotonic                  │
 ├───────────────────────────────────────────────────┤
 │ interfaces: Transport · LogStore · StateMachine · │
 │             Clock · Rng                            │
@@ -111,17 +107,9 @@ pub const Effect = union(enum) {
 
 `Driver`가 `Effect`를 Transport/LogStore/StateMachine에 실행한다. 이 분리 덕분에 코어는 시뮬레이터 안에서 그대로 돌아간다.
 
-### 4.3 `membership` — SWIM
+### 4.3 `membership`, 4.4 `clock`
 
-- ping / ping-req / ack, suspicion 서브프로토콜, 가십 piggyback
-- 인카네이션 번호로 오탐 복구
-- `PhiAccrual` 장애 감지기 (Hayashibara 2004) — 하트비트 간격 분포로 의심 수준 산출
-
-### 4.4 `clock`
-
-- `Hlc` (Hybrid Logical Clock) — silica MVCC 타임스탬프 후보
-- `Lamport`
-- `Clock` 인터페이스 — 시뮬레이터가 가상 시계 주입
+만들지 않는다. [비목표](#3-비목표-non-goals)를 본다. 시계는 `interfaces.Clock`으로 주입한다.
 
 ### 4.5 `sim` — 결정론적 시뮬레이션
 
@@ -176,9 +164,7 @@ try sim.check(.stateMachineSafety);
 - 4D 로그 컴팩션 정책
 
 ### Phase 5 — SWIM & Clocks
-- 5A `membership/swim.zig`
-- 5B `detector/phi_accrual.zig`
-- 5C `clock/hlc.zig`, `clock/lamport.zig`
+- 하지 않는다 (§3)
 
 ### Phase 6 — Adapters & Integration
 - 6A `adapters/sirocco_transport.zig` — TCP 프레이밍, 재연결
