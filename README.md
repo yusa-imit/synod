@@ -76,7 +76,7 @@ exe.root_module.addImport("synod_strata", disk);
 ## Build
 
 ```bash
-zig build            # library + CLI
+zig build            # compile the library and its tests, also with -Dtarget=...
 zig build test       # unit tests
 zig build test-failures  # stop the leader of three processes 100 times in each way
 zig build examples   # examples/journal.zig → zig-out/bin/journal

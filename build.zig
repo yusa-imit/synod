@@ -2,7 +2,7 @@
 //! failure detection for Zig.
 //!
 //! Steps:
-//!   zig build            — build library + CLI
+//!   zig build            — compile the library and its tests, for any -Dtarget
 //!   zig build test       — run all unit tests
 //!   zig build test-strata — run only those of the adapter on strata
 //!   zig build test-failures — stop the leader of three processes in 5 ways (-Dturns=N,
@@ -22,12 +22,8 @@ pub fn build(b: *std.Build) void {
     // Public library module — consumers `@import("synod")`
     const mod = add_library_module(b, target);
 
-    // CLI executable (diagnostics, version, small utilities)
-    const exe = add_cli_executable(b, mod, target, optimize);
-    add_run_step(b, exe);
-
     // Tests
-    const tests = add_test_step(b, mod, exe);
+    const tests = add_test_step(b, mod);
 
     // Tidy — Tiger Style size-floor checker (line length, function length).
     add_tidy_step(b, tests.step);
@@ -67,43 +63,14 @@ fn add_library_module(b: *std.Build, target: std.Build.ResolvedTarget) *std.Buil
     });
 }
 
-fn add_cli_executable(
-    b: *std.Build,
-    mod: *std.Build.Module,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-) *std.Build.Step.Compile {
-    const exe = b.addExecutable(.{
-        .name = "synod",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "synod", .module = mod },
-            },
-        }),
-    });
-    b.installArtifact(exe);
-    return exe;
-}
-
-fn add_run_step(b: *std.Build, exe: *std.Build.Step.Compile) void {
-    const run_step = b.step("run", "Run the CLI");
-    const run_cmd = b.addRunArtifact(exe);
-    run_step.dependOn(&run_cmd.step);
-    run_cmd.step.dependOn(b.getInstallStep());
-    run_cmd.addPassthruArgs();
-}
-
-fn add_test_step(b: *std.Build, mod: *std.Build.Module, exe: *std.Build.Step.Compile) TestSteps {
+/// There is no program to install. `zig build` compiles the tests, and with them all of the
+/// library, so that `zig build -Dtarget=...` checks it for a machine that is not at hand.
+fn add_test_step(b: *std.Build, mod: *std.Build.Module) TestSteps {
     const mod_tests = b.addTest(.{ .root_module = mod });
+    b.getInstallStep().dependOn(&mod_tests.step);
     const run_mod_tests = b.addRunArtifact(mod_tests);
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module });
-    const run_exe_tests = b.addRunArtifact(exe_tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
     return .{ .step = test_step, .mod_tests = mod_tests };
 }
 
