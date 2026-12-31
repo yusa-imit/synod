@@ -319,8 +319,8 @@ pub fn like_silica(seed: u64, plant: sim.Plant) sim.Options {
 }
 
 /// What the workers of one sweep share.
-/// The seed that this thread runs, for an assertion that fails in the core: it ends the program, and
-/// no `Report` is written.
+/// The seed that this thread runs, for an assertion that fails in the core: that ends the program,
+/// and no `Report` is written.
 threadlocal var current: ?struct { seed: u64, config: *const Config } = null;
 
 pub const panic = std.debug.FullPanic(panicked);
