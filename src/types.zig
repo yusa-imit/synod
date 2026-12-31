@@ -256,6 +256,14 @@ pub const SnapshotResponse = struct {
     match_index: Index,
 };
 
+/// The leader wants the receiver to lead in its place, at once (Raft thesis §3.10, ADR-018). A
+/// node that has never heard of this kind loses nothing by ignoring it.
+pub const TimeoutNow = struct {
+    header: Header,
+    /// Where the log of the leader ends. The receiver had all of it when this was sent.
+    last_log_index: Index,
+};
+
 /// Discriminants start at 1 (see `EntryKind`); an adapter may use this as its wire tag.
 pub const MessageKind = enum(u8) {
     request_vote = 1,
@@ -266,6 +274,7 @@ pub const MessageKind = enum(u8) {
     append_entries_response = 6,
     install_snapshot = 7,
     install_snapshot_response = 8,
+    timeout_now = 9,
 };
 
 /// Everything the core sends or receives. PreVote reuses `VoteRequest`/`VoteResponse` under a
@@ -280,6 +289,7 @@ pub const Message = union(MessageKind) {
     append_entries_response: AppendResponse,
     install_snapshot: SnapshotRequest,
     install_snapshot_response: SnapshotResponse,
+    timeout_now: TimeoutNow,
 
     /// Bounds `validate` enforces on `AppendRequest`/`SnapshotRequest`; the caller (driver,
     /// plan 003) supplies them, since only it knows the deployment's real limits.
@@ -309,7 +319,7 @@ pub const Message = union(MessageKind) {
             .append_entries => |*m| try validate_append_request(m, head.term, limits),
             .append_entries_response => |*m| try validate_append_response(m, head.term),
             .install_snapshot => |*m| try validate_snapshot_request(m, head.term, limits),
-            .install_snapshot_response => {},
+            .install_snapshot_response, .timeout_now => {},
         }
         assert(head.protocol_version >= protocol_version_min);
         assert(head.term != .zero);
@@ -798,12 +808,13 @@ const test_limits: Message.Limits = .{
     .snapshot_bytes_max = 1 << 20,
 };
 
-test "types: MessageKind has 8 discriminants starting at 1" {
-    try std.testing.expectEqual(@as(usize, 8), @typeInfo(MessageKind).@"enum".field_names.len);
+test "types: MessageKind has 9 discriminants starting at 1" {
+    try std.testing.expectEqual(@as(usize, 9), @typeInfo(MessageKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(u8, 1), @backingInt(MessageKind.request_vote));
     try std.testing.expectEqual(@as(u8, 8), @backingInt(MessageKind.install_snapshot_response));
     try std.testing.expectEqual(@as(?MessageKind, null), std.enums.fromInt(MessageKind, 0));
-    try std.testing.expectEqual(@as(?MessageKind, null), std.enums.fromInt(MessageKind, 9));
+    try std.testing.expectEqual(@as(u8, 9), @backingInt(MessageKind.timeout_now));
+    try std.testing.expectEqual(@as(?MessageKind, null), std.enums.fromInt(MessageKind, 10));
 }
 
 test "types: every Message payload's field 0 is header: Header" {

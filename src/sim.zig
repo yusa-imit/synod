@@ -83,4 +83,5 @@ test {
     _ = @import("sim/invariants_window_test.zig");
     _ = @import("sim/simulation_snapshot_test.zig");
     _ = @import("sim/simulation_changes_test.zig");
+    _ = @import("sim/simulation_hand_over_test.zig");
 }

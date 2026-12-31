@@ -334,6 +334,7 @@ pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const arguments: Arguments = try .parse(arena, args);
+    signals_take();
 
     const node = try arena.create(Node);
     node.journal = .{ .io = io, .gpa = gpa };
@@ -418,7 +419,7 @@ fn options_of(arguments: *const Arguments) synod.host.Options {
     };
 }
 
-/// Runs the node until its log or its journal fails.
+/// Runs the node until its log or its journal fails, or until a signal tells it to end.
 fn serve(io: Io, node: *Node, arguments: *const Arguments) !void {
     var own: ?Io.net.IpAddress = null;
     for (arguments.voters, arguments.addresses) |voter, address| {
@@ -443,7 +444,35 @@ fn serve(io: Io, node: *Node, arguments: *const Arguments) !void {
     try node.transport.start(&peers, node.host.receiver());
     defer node.transport.stop();
     try tasks.concurrent(io, clients_accept, .{ io, &clients, node, &tasks });
+    try tasks.concurrent(io, end_when_told, .{ io, node });
     try running.await(io);
+}
+
+var is_told_to_end: std.atomic.Value(bool) = .init(false);
+
+fn signals_take() void {
+    if (builtin.os.tag == .windows) return;
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = struct {
+            fn note(_: std.posix.SIG) callconv(.c) void {
+                is_told_to_end.store(true, .monotonic);
+            }
+        }.note },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &action, null);
+}
+
+/// Another node leads first, so that the others can go on at once.
+fn end_when_told(io: Io, node: *Node) Io.Cancelable!void {
+    while (!is_told_to_end.load(.monotonic)) try io.sleep(.fromMilliseconds(5), .awake);
+    const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } };
+    _ = node.host.hand_over(limit) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.HostStopped => return,
+    };
+    node.host.stop();
 }
 
 fn clients_accept(

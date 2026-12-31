@@ -25,6 +25,7 @@
 //!     install_snapshot             index u64, term u64, three counts u8 (voters,
 //!                                  voters_outgoing, learners), so many node ids u64, data
 //!     install_snapshot_response    match_index u64
+//!     timeout_now                  last_log_index u64
 //!
 //! The index of an entry is not in it, for it follows from `prev_log_index`. A frame ends where
 //! its body does; nothing may follow.
@@ -61,6 +62,7 @@ const entry_header_size: u32 = 13;
 const append_response_size: u32 = 25;
 const snapshot_request_size: u32 = 19;
 const snapshot_response_size: u32 = 8;
+const timeout_now_size: u32 = 8;
 /// Most node ids a configuration has.
 const nodes_max: u32 = 2 * types.voters_max + types.learners_max;
 
@@ -115,6 +117,7 @@ pub fn frame_size(message: *const Message) u32 {
             break :size snapshot_request_size + 8 * nodes + request.snapshot.data.len;
         },
         .install_snapshot_response => snapshot_response_size,
+        .timeout_now => timeout_now_size,
     };
     assert(body >= 1);
     return @intCast(header_size + body);
@@ -156,6 +159,7 @@ pub fn encode(message: *const Message, out: []u8) []const u8 {
         .append_entries_response => |*response| encode_append_response(response, body),
         .install_snapshot => |*request| encode_snapshot_request(request, body),
         .install_snapshot_response => |*response| put(body, 0, @backingInt(response.match_index)),
+        .timeout_now => |*request| put(body, 0, @backingInt(request.last_log_index)),
     }
     std.mem.writeInt(u64, frame[offset_checksum..][0..8], checksum(frame), .little);
     return frame;
@@ -254,6 +258,13 @@ pub fn decode(frame: []const u8, scratch: *Scratch) DecodeError!Message {
             break :response .{ .install_snapshot_response = .{
                 .header = header,
                 .match_index = @fromBackingInt(get(body, 0)),
+            } };
+        },
+        .timeout_now => request: {
+            if (body.len != timeout_now_size) return error.WireLength;
+            break :request .{ .timeout_now = .{
+                .header = header,
+                .last_log_index = @fromBackingInt(get(body, 0)),
             } };
         },
     };

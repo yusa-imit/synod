@@ -334,6 +334,25 @@ pub const Driver = struct {
         assert(driver.node.status().role != .leader);
     }
 
+    /// Tells another node to lead, if this one does and another one has the whole log, and returns
+    /// whether it did. This one leads on until the other has won: call this again after a while if
+    /// it still does, and propose nothing meanwhile. Precondition: not stopped.
+    pub fn hand_over(driver: *Driver, io: Io) Fault!bool {
+        try driver.settle(io);
+        driver.reads_done_len = 0;
+        const effects = driver.node.step(.hand_over) catch unreachable; // proof: it carries nothing
+        // that could be wrong.
+        var told = false;
+        for (effects.items) |*effect| switch (effect.*) {
+            .send => |*message| told = told or message.* == .timeout_now,
+            else => {},
+        };
+        try driver.execute(effects);
+        try driver.settle(io);
+        assert(!driver.stopped);
+        return told;
+    }
+
     /// Registers a ReadIndex read (leader only) and executes the effects. The read completes in
     /// a later call, visible through `reads_done` (`ready` or `failed`). Precondition: not
     /// stopped. A refused read returns its error and records nothing.

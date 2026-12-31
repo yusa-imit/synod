@@ -253,6 +253,10 @@ pub const Node = struct {
                 node.effects_len = 0;
                 if (node.role == .leader) leader_module.step_down(node);
             },
+            .hand_over => {
+                node.effects_len = 0;
+                transfer_module.hand_over(node);
+            },
             .propose => |data| try node.step_propose(data),
             .conf_change => |target| try reconfigure.step_conf_change(node, target),
             .read_index => |ctx| {
@@ -388,6 +392,10 @@ pub const Node = struct {
                 if (node.role == .leader and head.term == node.term) {
                     leader_module.step_snapshot_response(node, reply);
                 }
+            },
+            .timeout_now => |*request| {
+                node.step_term_only(head);
+                if (head.term == node.term) transfer_module.step_timeout_now(node, request);
             },
         }
         assert(node.effects_len <= node.effects.len);
@@ -569,7 +577,8 @@ pub const Node = struct {
 
     /// Starts an election: next term, vote for self, a fresh timer and tally, one
     /// `save_hard_state`, then a `request_vote` to every other voter. A lone voter wins at once.
-    fn campaign(node: *Node) void {
+    /// Internal to the raft submodules (`transfer.zig`); not part of the driver-facing surface.
+    pub fn campaign(node: *Node) void {
         assert(node.role != .leader);
         assert(node.effects_len == 0);
 
@@ -789,6 +798,7 @@ test {
     _ = @import("node_step_test.zig");
     _ = @import("node_election_test.zig");
     _ = @import("node_prevote_test.zig");
+    _ = @import("node_transfer_test.zig");
     _ = @import("node_invariants_test.zig");
 }
 
@@ -807,6 +817,7 @@ const node_init = @import("node_init.zig");
 const read_module = @import("read.zig");
 const reconfigure = @import("reconfigure.zig");
 const snapshot_module = @import("snapshot.zig");
+const transfer_module = @import("transfer.zig");
 const types = @import("../types.zig");
 
 const ConfError = types.ConfError;

@@ -71,6 +71,9 @@ pub const Input = union(enum) {
     /// The state machine of a leader is no good any more, so it stops leading, at the same term.
     /// Nothing if it does not lead.
     resign,
+    /// The leader is about to stop, and tells another node to lead (`transfer.zig`). Nothing if it
+    /// does not lead, or if no other voter that is there has the whole log yet.
+    hand_over,
 };
 
 /// One ReadIndex read: the caller's `ctx` and the commit index it must see applied (ADR-009).

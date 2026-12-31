@@ -531,6 +531,7 @@ pub const Network = struct {
             .pre_vote_response,
             .append_entries_response,
             .install_snapshot_response,
+            .timeout_now,
             => {},
             .install_snapshot => |request| network.copy_snapshot(slot, &request),
         }

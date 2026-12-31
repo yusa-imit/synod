@@ -151,6 +151,9 @@ pub const Options = struct {
     faults: Faults,
     proposals: Proposals,
     changes: Changes = .none,
+    /// A node that leads is told to give the lead to another one every `[1, this]` ms
+    /// (`Driver.hand_over`); 0 for never.
+    hand_over_interval_ms_max: u32 = 0,
     /// Snapshots are written while the node goes on (`StateMachine.SnapshotError.SnapshotLater`):
     /// at each tick a quarter of those that wait are done, and now and then one fails.
     snapshots_later: bool = false,
@@ -247,6 +250,8 @@ pub const Options = struct {
             .op_interval_ms_max = 40,
             .fault = .none,
         };
+        // In every third seed leaders give their place away, about as often as they lose it.
+        if (seed % 3 == 0) options.hand_over_interval_ms_max = 1000;
         assert(options.workload.put_percent < 100);
         assert(options.network.delay_ms_max >= options.network.delay_ms_min);
         assert(options.network.loss_percent <= 100);
@@ -309,6 +314,8 @@ pub const Stats = struct {
     snapshots_abandoned: u64,
     /// Membership changes that a leader has begun. It begins none before the last one is over.
     changes: u64,
+    /// Times a leader has told another node to lead.
+    hand_overs: u64,
     workload: Workload.Stats,
     network: Network.Stats,
     /// A hash of the network trace, the event count, the clock, every applied entry's
@@ -365,10 +372,10 @@ pub const Error = invariants.Violation || LimitError || LivenessError || NodeErr
 pub const Report = struct { seed: u64, event_index: u64, violation: Error };
 
 /// What the next event is and when it happens. At equal times the order is the declaration
-/// order: `deliver < tick < restart < fault < heal < propose < command < change`. `slot` is the
-/// node of a `restart`.
+/// order: `deliver < tick < restart < fault < heal < propose < command < change < hand_over`.
+/// `slot` is the node of a `restart`.
 const Event = struct {
-    kind: enum(u8) { deliver, tick, restart, fault, heal, propose, command, change },
+    kind: enum(u8) { deliver, tick, restart, fault, heal, propose, command, change, hand_over },
     time_ms: u64,
     slot: u8,
 };
@@ -413,6 +420,10 @@ pub const Simulation = struct {
     syncs_prng: Prng,
     change_next_ms: u64,
     changes: u64,
+    /// Draws when a leader gives its place away, and which one (`derive_seed(.faults, 3)`).
+    hand_overs_prng: Prng,
+    hand_over_next_ms: u64,
+    hand_overs: u64,
     /// Draws when a snapshot is written (`derive_seed(.faults, 2)`).
     snapshots_prng: Prng,
     /// `settle` has begun: no new faults and no new work.
@@ -518,6 +529,14 @@ pub const Simulation = struct {
         if (options.changes.interval_ms_max > 0) {
             const interval_ms_max: u64 = options.changes.interval_ms_max;
             simulation.change_next_ms = 1 + simulation.changes_prng.uint_less_than(interval_ms_max);
+        }
+        simulation.hand_overs_prng = Prng.init(prng_module.derive_seed(options.seed, .faults, 3));
+        simulation.hand_over_next_ms = std.math.maxInt(u64);
+        simulation.hand_overs = 0;
+        if (options.hand_over_interval_ms_max > 0) {
+            const prng = &simulation.hand_overs_prng;
+            const interval_ms_max: u64 = options.hand_over_interval_ms_max;
+            simulation.hand_over_next_ms = 1 + prng.uint_less_than(interval_ms_max);
         }
         assert(simulation.propose_next_ms > 0);
         assert(simulation.fault_next_ms > 0);
@@ -636,6 +655,7 @@ pub const Simulation = struct {
         simulation.fault_next_ms = std.math.maxInt(u64);
         simulation.propose_next_ms = std.math.maxInt(u64);
         simulation.change_next_ms = std.math.maxInt(u64);
+        simulation.hand_over_next_ms = std.math.maxInt(u64);
         simulation.heal_at_ms = std.math.maxInt(u64);
         simulation.network.heal();
         simulation.cut_slot = null;
@@ -795,6 +815,7 @@ pub const Simulation = struct {
             .snapshots_late = simulation.snapshots.late,
             .snapshots_abandoned = simulation.snapshots.abandoned,
             .changes = simulation.changes,
+            .hand_overs = simulation.hand_overs,
             .workload = simulation.workload.stats(),
             .network = simulation.network.stats(),
             .digest = simulation.digest(),
@@ -869,6 +890,9 @@ pub const Simulation = struct {
         if (simulation.change_next_ms < best.time_ms) {
             best = .{ .kind = .change, .time_ms = simulation.change_next_ms, .slot = 0 };
         }
+        if (simulation.hand_over_next_ms < best.time_ms) {
+            best = .{ .kind = .hand_over, .time_ms = simulation.hand_over_next_ms, .slot = 0 };
+        }
         assert(best.time_ms >= now_ms);
         return best;
     }
@@ -924,6 +948,7 @@ pub const Simulation = struct {
             .propose => try simulation.propose_draw(io),
             .command => try simulation.command_draw(io),
             .change => try simulation.change_draw(io),
+            .hand_over => try simulation.hand_over_draw(io),
         }
     }
 
@@ -972,6 +997,24 @@ pub const Simulation = struct {
         for (nodes, 0..) |*sim_node, slot| {
             if (!sim_node.down) simulation.reads_collect(@intCast(slot));
         }
+    }
+
+    /// One seeded leader is told to give its place away; the next one is due
+    /// `[1, hand_over_interval_ms_max]` ms from now. It takes commands meanwhile, which a host does
+    /// not let it do: that must cost nothing but time either.
+    fn hand_over_draw(simulation: *Simulation, io: Io) Error!void {
+        const interval_ms_max: u64 = simulation.options.hand_over_interval_ms_max;
+        assert(interval_ms_max > 0);
+        const prng = &simulation.hand_overs_prng;
+        const interval_ms = 1 + prng.uint_less_than(interval_ms_max);
+        simulation.hand_over_next_ms = simulation.virtual_clock.time_ms + interval_ms;
+        const nodes = simulation.nodes[0..simulation.options.nodes_count];
+        const slot = changes_module.draw_leader(nodes, prng) orelse return;
+        const told = nodes[slot].driver.hand_over(io) catch |err| {
+            return simulation.node_fault(io, slot, err);
+        };
+        simulation.hand_overs += @intFromBool(told);
+        simulation.reads_collect(slot);
     }
 
     /// A node returned `err` from its driver. A store failure armed by a torn crash is the

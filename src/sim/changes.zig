@@ -67,8 +67,8 @@ pub fn entry_bytes_max(nodes_count: u8) u32 {
     return bytes;
 }
 
-/// Asks a seeded node that believes it leads for a seeded change.
-pub fn draw(io: Io, nodes: []SimNode, prng: *Prng) Outcome {
+/// A seeded one of the nodes that believe they lead, or null if none does.
+pub fn draw_leader(nodes: []const SimNode, prng: *Prng) ?u8 {
     assert(nodes.len >= 2);
     assert(nodes.len <= nodes_max);
     var leaders: [nodes_max]u8 = undefined;
@@ -78,8 +78,15 @@ pub fn draw(io: Io, nodes: []SimNode, prng: *Prng) Outcome {
         leaders[leaders_count] = @intCast(slot);
         leaders_count += 1;
     }
-    if (leaders_count == 0) return .refused;
-    const slot = leaders[@intCast(prng.uint_less_than(leaders_count))];
+    if (leaders_count == 0) return null;
+    return leaders[@intCast(prng.uint_less_than(leaders_count))];
+}
+
+/// Asks a seeded node that believes it leads for a seeded change.
+pub fn draw(io: Io, nodes: []SimNode, prng: *Prng) Outcome {
+    assert(nodes.len >= 2);
+    assert(nodes.len <= nodes_max);
+    const slot = draw_leader(nodes, prng) orelse return .refused;
 
     var voters: [nodes_max]NodeId = undefined;
     var learners: [nodes_max]NodeId = undefined;
