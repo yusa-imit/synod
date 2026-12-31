@@ -24,6 +24,13 @@ All notable changes to this project are documented in this file. Format follows
 - `zig build test-failures` takes the place of `zig build test-kill`, and does all of that to the
   journal of `examples/`. `-Dturns=N` says how often, `-Dfailure=NAME` chooses one way.
 
+### Removed
+
+- `synod.membership` (SWIM), `synod.detector` and `synod.clock`, which were names without code. The log
+  says who the members are, and a node that hears nothing from its leader elects another one: neither
+  silica nor zoltraak, not even its cluster, needs more. `raft/membership.zig` is something else and
+  stays.
+
 ### Fixed
 
 - On macOS, a node could end when another one closed a connection right after it had made it.
