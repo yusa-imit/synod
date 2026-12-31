@@ -9,10 +9,6 @@ const synod = @import("synod");
 
 const Bench = struct { name: []const u8, run: *const fn (Io, std.mem.Allocator) anyerror!u64 };
 
-fn noop(_: Io, _: std.mem.Allocator) !u64 {
-    return 1;
-}
-
 /// Scenarios `sim_cluster_5_nodes_10s` runs, one seed each; `ns/op` is the mean time of one.
 const sim_runs_count: u64 = 11;
 
@@ -31,7 +27,6 @@ fn sim_cluster_5_nodes_10s(io: Io, gpa: std.mem.Allocator) !u64 {
 }
 
 const benches = [_]Bench{
-    .{ .name = "noop", .run = noop },
     .{ .name = "sim_cluster_5_nodes_10s", .run = sim_cluster_5_nodes_10s },
 };
 
@@ -70,17 +65,17 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test "matches_filter: no filter matches every benchmark" {
-    try std.testing.expect(matches_filter("noop", null));
+    try std.testing.expect(matches_filter("sim_cluster", null));
 }
 
 test "matches_filter: substring filter matches" {
-    try std.testing.expect(matches_filter("noop", "no"));
+    try std.testing.expect(matches_filter("sim_cluster", "cluster"));
 }
 
 test "matches_filter: non-matching filter excludes the benchmark" {
-    try std.testing.expect(!matches_filter("noop", "xyz"));
+    try std.testing.expect(!matches_filter("sim_cluster", "xyz"));
 }
 
 test "matches_filter: empty-string filter matches everything" {
-    try std.testing.expect(matches_filter("noop", ""));
+    try std.testing.expect(matches_filter("sim_cluster", ""));
 }

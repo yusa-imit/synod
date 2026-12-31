@@ -24,6 +24,12 @@ All notable changes to this project are documented in this file. Format follows
 - `zig build test-failures` takes the place of `zig build test-kill`, and does all of that to the
   journal of `examples/`. `-Dturns=N` says how often, `-Dfailure=NAME` chooses one way.
 
+### Removed
+
+- The program `synod`, which could print the version of the library and nothing else. `zig build`
+  compiles the library with its tests now, so `zig build -Dtarget=...` checks all of it for a machine
+  that is not at hand. The programs that do something are `zig build sim` and the journal of `examples/`.
+
 ### Fixed
 
 - On macOS, a node could end when another one closed a connection right after it had made it.

@@ -462,7 +462,6 @@ test "tidy: is_core_purity_file is true for exactly the five ADR-002 core-purity
 }
 
 test "tidy: is_core_purity_file excludes the std.Io-boundary files main/bench/driver/adapters" {
-    try testing.expect(!tidy.is_core_purity_file("src/main.zig"));
     try testing.expect(!tidy.is_core_purity_file("bench/main.zig"));
     try testing.expect(!tidy.is_core_purity_file("src/driver.zig"));
     try testing.expect(!tidy.is_core_purity_file("src/adapters.zig"));

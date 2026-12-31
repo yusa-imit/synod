@@ -272,7 +272,7 @@ pub const wire_struct_names = [_][]const u8{ "Message", "Entry", "HardState", "S
 
 /// Core-purity files (`docs/adr/0002-io-at-the-boundary.md`): `std.Io` never appears in these
 /// — they take the injected `Clock`/`Rng` vtables from `src/interfaces.zig` instead, so
-/// `src/sim.zig` can drive them deterministically. `src/main.zig`, `bench/main.zig`,
+/// `src/sim.zig` can drive them deterministically. `bench/main.zig`,
 /// `src/driver.zig`, and `src/adapters.zig` are the `std.Io` boundary and are deliberately
 /// excluded. Every `.zig` file under `core_purity_dir` (`src/raft/`, plan 003 item 2A-i) is
 /// core-purity too, by prefix rather than by list entry, so a new file there is covered
