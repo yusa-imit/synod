@@ -45,6 +45,9 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- A server that lost its power or its network while it got a snapshot held up the sender for a minute,
+  and no other server got one meanwhile. The sender gives up when the connection for the messages to
+  that server ends, which is after `silence_ms` and a `ping_ms`.
 - `Host.wait` never returned on a leader that had left the cluster, for the records that it had taken
   just before: the others do not talk to it any more. Now it says `RecordUnknown`.
 - On macOS, a node could end when another one closed a connection right after it had made it.

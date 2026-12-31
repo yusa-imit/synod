@@ -122,13 +122,18 @@ pub fn read_some(io: Io, stream: net.Stream, out: []u8) Error!usize {
 
 /// Reads what has come already. Null if that is nothing.
 pub fn read_ready(io: Io, stream: net.Stream, out: []u8) Error!?usize {
+    return read_within(io, stream, out, 0);
+}
+
+/// Reads at least one byte, or nothing if none comes within `patience_ms`: then null.
+pub fn read_within(io: Io, stream: net.Stream, out: []u8, patience_ms: u32) Error!?usize {
     assert(out.len > 0);
     var parts = [_][]u8{out};
     const operation: Io.Operation = .{ .net_read = .{
         .socket_handle = stream.socket.handle,
         .data = &parts,
     } };
-    const result = io.operateTimeout(operation, timeout_of(0)) catch |err| switch (err) {
+    const result = io.operateTimeout(operation, timeout_of(patience_ms)) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.Timeout => return null,
         error.ConcurrencyUnavailable => return error.ConnectionLost,

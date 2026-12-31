@@ -232,6 +232,14 @@ pub const Link = struct {
         return if (link.node == node) link.address_copy(host) else null;
     }
 
+    /// What is known of the connection to `node`, or null if this link is for another one by now.
+    pub fn status_of(link: *Link, io: Io, node: NodeId) ?Status {
+        assert(node != .none);
+        link.mutex.lockUncancelable(io);
+        defer link.mutex.unlock(io);
+        return if (link.node == node) link.status else null;
+    }
+
     /// The name of its host is copied into `host`. Precondition: `mutex` held.
     fn address_copy(link: *const Link, host: *[Address.host_bytes_max]u8) Address {
         var address = link.address;

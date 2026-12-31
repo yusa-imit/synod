@@ -76,6 +76,10 @@ const Inbox = struct {
     busy: bool = false,
     /// While set, `file_receive` reads nothing.
     files_busy: bool = false,
+    /// While set, `file_receive` has read all of a file, and does not return.
+    disk_busy: bool = false,
+    /// How many files `file_receive` has read to the end.
+    files_read: u32 = 0,
     /// Whether it takes files.
     files: bool = false,
     /// The file that arrived last, and how many did.
@@ -113,8 +117,11 @@ const Inbox = struct {
             reader.toss(some.len);
         } else |err| if (err != error.EndOfStream) return error.FileRefused;
         if (size != file.size or hasher.final() != file.hash) return error.FileRefused;
-        inbox.mutex.lockUncancelable(io);
+        try inbox.mutex.lock(io);
         defer inbox.mutex.unlock(io);
+        inbox.files_read += 1;
+        inbox.changed.broadcast(io);
+        while (inbox.disk_busy) try inbox.changed.wait(io, &inbox.mutex);
         inbox.file_index = file.index;
         inbox.file_count += 1;
     }
@@ -130,6 +137,21 @@ const Inbox = struct {
         defer inbox.mutex.unlock(io);
         inbox.files_busy = busy;
         inbox.changed.broadcast(io);
+    }
+
+    fn set_disk_busy(inbox: *Inbox, busy: bool) void {
+        inbox.mutex.lockUncancelable(io);
+        defer inbox.mutex.unlock(io);
+        inbox.disk_busy = busy;
+        inbox.changed.broadcast(io);
+    }
+
+    /// Waits until `count` files have been read to the end.
+    fn wait_read(inbox: *Inbox, count: u32) !void {
+        const until = socket.timeout_of(patience_ms).toDeadline(io);
+        try inbox.mutex.lock(io);
+        defer inbox.mutex.unlock(io);
+        while (inbox.files_read < count) try inbox.changed.waitTimeout(io, &inbox.mutex, until);
     }
 
     fn receive(ptr: *anyopaque, _: Io, messages: []const Message) Io.Cancelable!void {
@@ -822,4 +844,50 @@ test "tcp: a file that does not arrive is an error, and the next one does" {
     one.transport.stop();
     try testing.expectError(failure, made.send(&one, 2));
     try one.transport.start(&one.server, one.inbox.receiver());
+}
+
+test "tcp: a node that is gone before its file is on the disk holds up no other" {
+    var one: Station = undefined;
+    try one.init(&options_of(1), 0);
+    defer one.deinit();
+    var two: Station = undefined;
+    two.inbox = .{ .files = true };
+    try two.init_again(&options_of(2), 0);
+    defer two.deinit();
+    var road: Road = undefined;
+    try road.init(two.server.socket.address);
+    defer road.deinit();
+    try one.transport.peer_set(node_of(2), .{ .ip = road.server.socket.address });
+    const round = try one.reach(1, 2, &two.inbox, 1);
+    const made = try Made.init(1, 300_000);
+    defer made.deinit();
+
+    // A slow disk is waited for, longer than a silent node.
+    two.inbox.set_disk_busy(true);
+    var sending = try io.concurrent(Made.send, .{ &made, &one, 2 });
+    defer sending.cancel(io) catch {};
+    try two.inbox.wait_read(1);
+    try socket.timeout_of(600).sleep(io);
+    two.inbox.set_disk_busy(false);
+    try sending.await(io);
+    try testing.expectEqual(@as(u32, 1), two.inbox.file_count);
+
+    // Then nothing comes from the node any more, and nobody says that it is gone.
+    const next = try Made.init(2, 300_000);
+    defer next.deinit();
+    two.inbox.set_disk_busy(true);
+    var lost = try io.concurrent(Made.send, .{ &next, &one, 2 });
+    defer lost.cancel(io) catch {};
+    try two.inbox.wait_read(2);
+    road.closed.store(true, .monotonic);
+    const start_ms = socket.now_ms(io);
+    try testing.expectError(error.FileNotDelivered, lost.await(io));
+    try testing.expect(socket.now_ms(io) - start_ms < patience_ms);
+
+    // It had the file after all, and says so once it can be heard again.
+    two.inbox.set_disk_busy(false);
+    road.closed.store(false, .monotonic);
+    _ = try one.reach(1, 2, &two.inbox, round);
+    try next.send(&one, 2);
+    try testing.expectEqual(@as(u64, 2), two.inbox.file_index);
 }

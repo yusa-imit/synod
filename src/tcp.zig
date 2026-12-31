@@ -251,9 +251,7 @@ pub const Transport = struct {
     pub fn peer_status(transport: *Transport, node: NodeId) ?PeerStatus {
         assert(node != .none);
         const link = transport.link_of(node) orelse return null;
-        link.mutex.lockUncancelable(transport.io);
-        defer link.mutex.unlock(transport.io);
-        return if (link.node == node) link.status else null;
+        return link.status_of(transport.io, node);
     }
 
     /// `interfaces.Transport`. A message to a node that is not a peer is dropped.
@@ -301,6 +299,8 @@ pub const Transport = struct {
             .settings = settings,
             .guard = guard,
             .stream = stream,
+            .link = link,
+            .to = to,
         };
         return sending.run(io, file, reader);
     }

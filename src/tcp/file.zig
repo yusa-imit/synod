@@ -31,8 +31,8 @@ const Receiver = inbound_module.Receiver;
 const SnapshotFile = interfaces.SnapshotFile;
 
 const header_size = 24;
-/// How long a sender waits until the other side has its file on the disk. If that takes longer, it
-/// learns the next time that the file is there.
+/// How long a sender waits until the other side has its file on the disk, while the messages to it
+/// have their connection. If that takes longer, it learns the next time that the file is there.
 const disk_ms: u32 = 60_000;
 
 const Verdict = enum(u8) { wanted = 1, here = 2, refused = 3 };
@@ -41,6 +41,9 @@ pub const Sending = struct {
     settings: *const link_module.Settings,
     guard: *Guard,
     stream: net.Stream,
+    /// The connection for the messages to `to`, whose pings tell whether it is still there.
+    link: *link_module.Link,
+    to: NodeId,
 
     /// Everything after the hello. Returns when the other side has the file.
     pub fn run(
@@ -71,6 +74,7 @@ pub const Sending = struct {
             .here => return,
             .refused => return error.FileNotDelivered,
         }
+        const before = sending.link.status_of(io, sending.to) orelse return error.FileNotDelivered;
         var left = file.size;
         while (left > 0) {
             const some = try reader.peekGreedy(1);
@@ -79,8 +83,29 @@ pub const Sending = struct {
             reader.toss(piece.len);
             left -= piece.len;
         }
-        sending.guard.extend(io, socket.now_ms(io) + disk_ms);
-        if (try sending.verdict(io) != .here) return error.FileNotDelivered;
+        if (try sending.disk_wait(io, before.connected) != .here) return error.FileNotDelivered;
+    }
+
+    /// What the other side says once the file is on its disk. It says nothing before, so a node
+    /// that is gone looks the same here as a slow one, and no other node gets a file meanwhile. So
+    /// this ends with the connection for the messages, if that one was there before: `known`.
+    fn disk_wait(sending: *const Sending, io: Io, known: bool) socket.Error!Verdict {
+        const until_ms = socket.now_ms(io) + disk_ms;
+        sending.guard.extend(io, until_ms);
+        const period_ms = @max(1, sending.settings.ping_ms / 4);
+        var connection: ?u64 = null;
+        var byte: [1]u8 = undefined;
+        while (socket.now_ms(io) < until_ms) {
+            const status = sending.link.status_of(io, sending.to) orelse break;
+            if (status.connected) {
+                if (connection == null) connection = status.connections;
+                if (connection.? != status.connections) break;
+            } else if (known or connection != null) break;
+            if (try socket.read_within(io, sending.stream, &byte, period_ms)) |_| {
+                return verdict_of(byte[0]);
+            }
+        }
+        return error.ConnectionLost;
     }
 
     fn write(sending: *const Sending, io: Io, bytes: []const u8) socket.Error!void {
@@ -92,9 +117,13 @@ pub const Sending = struct {
     fn verdict(sending: *const Sending, io: Io) socket.Error!Verdict {
         var byte: [1]u8 = undefined;
         try socket.read_all(io, sending.stream, &byte);
-        return std.enums.fromInt(Verdict, byte[0]) orelse error.ConnectionLost;
+        return verdict_of(byte[0]);
     }
 };
+
+fn verdict_of(byte: u8) error{ConnectionLost}!Verdict {
+    return std.enums.fromInt(Verdict, byte) orelse error.ConnectionLost;
+}
 
 /// The other side, after the hello was accepted. `buffer` is only for this.
 pub fn receive(
