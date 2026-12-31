@@ -77,6 +77,10 @@ file, and lets the message go when the file is on the other disk. Raft sends it 
 anyway, so nothing has to be remembered but one errand. The other side takes no `InstallSnapshot`
 whose file it does not have. One file is sent at a time, and one received.
 
+The other side says that the file is on its disk, and nothing before. A slow disk may take a minute.
+But a server that has lost its power looks the same, and no other one would get a file meanwhile. So
+the sender also gives up when the connection for the messages, which has pings, has ended.
+
 **No new snapshot while one is sent**, unless the log runs out of room: the node that gets it has to
 find the log going on where it ends.
 
